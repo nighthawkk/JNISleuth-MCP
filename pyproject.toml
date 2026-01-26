@@ -10,8 +10,14 @@ readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 authors = [
-    { name = "JNISleuth-MCP Contributors" }
+    { name = "Aman Kumar (@nighthawkk)" }
 ]
+[project.urls]
+Homepage = "https://github.com/nighthawkk/JNISleuth-MCP"
+Repository = "https://github.com/nighthawkk/JNISleuth-MCP"
+Issues = "https://github.com/nighthawkk/JNISleuth-MCP/issues"
+
+
 keywords = ["android", "jni", "reverse-engineering", "ghidra", "jadx", "mcp", "arm64", "dobby"]
 dependencies = []
 

@@ -165,8 +165,22 @@ jbyteArray Java_com_dropper_Core_decryptPayload(
 
 Want visual exploration instead of raw JSON or terminal tables? `JNISleuth-MCP` ships a **zero-dependency, offline-capable interactive workbench** in two modes:
 
+<p align="center">
+  <img src="./docs/assets/jnisleuth_studio_demo.gif" alt="JNISleuth Studio Walkthrough: Before/After C Typing, Interactive SVG Call Graph, OLLVM & IOC Lab, and YARA/IDA/Ghidra Exports" width="100%" />
+</p>
+
+<details>
+<summary>📸 View Static High-Resolution Cross-Boundary Bridge Screenshot</summary>
+<p align="center">
+  <img src="./docs/assets/jnisleuth_studio_ui.png" alt="JNISleuth Studio Cross-Boundary Bridge View" width="100%" />
+</p>
+</details>
+
 1. **Zero-Server Standalone HTML Report (`--html-report`):**
    ```bash
+   # Zero-install (plain python3 — no uv/pip required):
+   PYTHONPATH=src python3 -m jnisleuth scan --apk samples/banker_dropper.apk --html-report report.html
+   # Or via uv:
    uv run jnisleuth scan --apk samples/banker_dropper.apk --html-report report.html
    ```
    Generates a single self-contained HTML file (no external CDN dependencies, safe for air-gapped analysis VMs) featuring:
@@ -177,9 +191,9 @@ Want visual exploration instead of raw JSON or terminal tables? `JNISleuth-MCP` 
 
 2. **Local Interactive Studio Server (`jnisleuth ui`):**
    ```bash
-   uv run jnisleuth ui --apk samples/banker_dropper.apk --port 8765 --open
+   PYTHONPATH=src python3 -m jnisleuth ui --apk samples/banker_dropper.apk --port 8765 --open
    ```
-   Opens a local browser studio (`http://127.0.0.1:8765`) with drag-and-drop `.apk`/`.apks`/`.so` + `register_natives.json` upload, live re-scanning, one-click `.deobf.so` OLLVM patch download, and HTML report export.
+   Opens a local browser studio (`http://127.0.0.1:8765`) with drag-and-drop `.apk`/`.apks`/`.so` + `register_natives.json` upload, deep-linkable URLs (`?tab=ollvm`, `?method=decryptPayload&c=after`), live re-scanning, one-click `.deobf.so` OLLVM patch download, and HTML report export.
 
 ---
 
@@ -196,36 +210,39 @@ Many wild Android malware families and commercial protectors immediately crash o
 ## 🚀 2-Minute Quickstart
 
 ### Prerequisites
-* Python 3.10+ (`pip install uv`)
-* Ghidra 11.0+ (`GHIDRA_INSTALL_DIR`) or IDA Pro 9.0+ (`IDA_INSTALL_DIR` / `idapyswitch`)
-* Jadx CLI installed in `$PATH`
+* **Python 3.10+** (zero required third-party dependencies — works with plain `python3` or `uv`)
+* *(Optional)* Ghidra 11.0+ (`GHIDRA_INSTALL_DIR`) or IDA Pro 9.0+ (`IDA_INSTALL_DIR` / `idapyswitch`)
+* *(Optional)* Jadx CLI installed in `$PATH` (automatically used for real Java caller decompilation)
 * *(Optional)* Android NDK r26+ & ADB for dynamic Dobby collection
 
-### Installation
+### Installation & Zero-Install Usage
 ```bash
 git clone https://github.com/nighthawkk/JNISleuth-MCP.git
 cd JNISleuth-MCP
+
+# Zero-install (plain python3 — works on macOS/Linux without uv or pip):
+PYTHONPATH=src python3 -m jnisleuth scan --apk examples/obfuscated_jni_sample.apk --html-report jnisleuth_report.html
+PYTHONPATH=src python3 -m jnisleuth ui --apk examples/obfuscated_jni_sample.apk --port 8765 --open
+
+# Or with uv:
 uv sync
-
-# 1. Scan an APK or Split-APK (.apks/.xapk), sync Ghidra/IDA, and export an interactive HTML report:
 uv run jnisleuth scan --apk examples/obfuscated_jni_sample.apk --html-report jnisleuth_report.html
+uv run jnisleuth ui --apk examples/obfuscated_jni_sample.apk --port 8765 --open
 
-# 2. Launch the local interactive JNISleuth Studio UI (zero extra dependencies):
-uv run jnisleuth ui --apk examples/obfuscated_jni_sample.apk --port 8765
-
-# 3. Auto-discover, resolve & patch OLLVM CSEL + BR X8 indirect branches in JNI_OnLoad:
-uv run jnisleuth deobfuscate --so examples/libcore-crypto.so --offset auto --patch-out examples/libcore-crypto.deobf.so
+# Auto-discover, resolve & patch OLLVM CSEL + BR X8 indirect branches in JNI_OnLoad:
+PYTHONPATH=src python3 -m jnisleuth deobfuscate --so examples/libcore-crypto.so --offset auto --patch-out examples/libcore-crypto.deobf.so
 ```
 
 ### Connect to Any LLM / IDE Agent (`mcp.json` / `settings.json`)
-Works out of the box with **Gemini CLI (`~/.gemini/settings.json`)**, **Cursor (`.cursor/mcp.json`)**, **Windsurf**, **Cline**, **Continue.dev (Ollama)**, **ChatGPT Desktop**, and **Claude**:
+Works out of the box with **Gemini CLI (`~/.gemini/settings.json`)**, **Cursor (`.cursor/mcp.json`)**, **Windsurf**, **Cline**, **Continue.dev (Ollama)**, **ChatGPT Desktop**, and **Claude** (using either `python3` directly or `uv`):
 ```json
 {
   "mcpServers": {
     "jnisleuth-mcp": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/JNISleuth-MCP", "jnisleuth-mcp"],
+      "command": "python3",
+      "args": ["-m", "jnisleuth.mcp_server"],
       "env": {
+        "PYTHONPATH": "/path/to/JNISleuth-MCP/src",
         "GHIDRA_INSTALL_DIR": "/opt/ghidra",
         "IDA_INSTALL_DIR": "/opt/idapro-9.0"
       }

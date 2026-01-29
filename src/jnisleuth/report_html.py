@@ -236,6 +236,9 @@ def build_full_studio_payload(
                 sd["tag"] = _classify_string_tag(s.value)
                 all_strings.append(sd)
 
+    tag_priority = {"IOC": 0, "JNI": 1, "STRING": 2}
+    all_strings.sort(key=lambda item: (tag_priority.get(item.get("tag", "STRING"), 9), item.get("offset", "")))
+
     stem = target.stem
     ghidra_manifest = sync_ghidra_jni_types(
         bindings,
@@ -416,8 +419,9 @@ def render_studio_html(
     }}
     .tab.active {{ color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }}
     .hidden {{ display: none !important; }}
-    .split {{ display: grid; grid-template-columns: 330px 1fr; gap: 14px; align-items: start; }}
-    @media (max-width: 960px) {{ .split {{ grid-template-columns: 1fr; }} }}
+    .split {{ display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 14px; align-items: start; }}
+    .split > * {{ min-width: 0; }}
+    @media (max-width: 960px) {{ .split {{ grid-template-columns: minmax(0, 1fr); }} }}
     .rail-head {{ padding: 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }}
     .rail-filters {{ display: flex; gap: 6px; }}
     .rail-filters input {{ flex: 1; min-width: 0; }}
@@ -438,17 +442,19 @@ def render_studio_html(
       border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); font-size: 12px;
     }}
     .upcall-pill.active {{ border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }}
-    .code-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
-    @media (max-width: 1120px) {{ .code-grid {{ grid-template-columns: 1fr; }} }}
+    .code-grid {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }}
+    .code-grid > * {{ min-width: 0; }}
+    @media (max-width: 1080px) {{ .code-grid {{ grid-template-columns: minmax(0, 1fr); }} }}
     .code-head {{ padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; }}
     pre.code {{
-      margin: 0; padding: 12px; background: var(--code-bg); overflow-x: auto; font-size: 12px;
+      margin: 0; padding: 12px; background: var(--code-bg); overflow-x: auto; font-size: 11.5px;
       line-height: 1.55; border-bottom-left-radius: 12px; border-bottom-right-radius: 12px;
     }}
     .line-hi {{ display: block; background: rgba(245,158,11,0.18); border-left: 2px solid var(--accent); margin: 0 -12px; padding: 0 10px; }}
     .ln {{ color: var(--muted); user-select: none; margin-right: 10px; display: inline-block; width: 22px; text-align: right; }}
-    .two-col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }}
-    @media (max-width: 960px) {{ .two-col {{ grid-template-columns: 1fr; }} }}
+    .two-col {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }}
+    .two-col > * {{ min-width: 0; }}
+    @media (max-width: 960px) {{ .two-col {{ grid-template-columns: minmax(0, 1fr); }} }}
     table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
     th, td {{ text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }}
     th {{ color: var(--muted); font-weight: 600; }}
@@ -990,6 +996,48 @@ def render_studio_html(
         }}
       }});
     }}
+
+    // Optional URL query deep-links (?tab=bridge|graph|ollvm|export&method=...&c=before|after&upcall=0&exp=yara_rule&theme=light)
+    (function applyUrlParams() {{
+      const qs = new URLSearchParams(window.location.search);
+      const theme = qs.get("theme");
+      if (theme === "light" || theme === "dark") {{
+        document.documentElement.setAttribute("data-theme", theme);
+        document.getElementById("themeBtn").textContent = theme === "dark" ? "Light Theme" : "Dark Theme";
+      }}
+      const methodQ = qs.get("method");
+      if (methodQ && DATA && Array.isArray(DATA.bindings)) {{
+        const foundIdx = DATA.bindings.findIndex(b =>
+          b.qualified_method === methodQ || b.method_name === methodQ || (b.qualified_method || "").includes(methodQ)
+        );
+        if (foundIdx >= 0) ui.selectedIdx = foundIdx;
+      }}
+      if (qs.get("c") === "before") ui.showAfterC = false;
+      const upIdx = qs.get("upcall");
+      if (upIdx !== null && DATA && DATA.bindings && DATA.bindings[ui.selectedIdx]) {{
+        const uList = DATA.bindings[ui.selectedIdx].upcalls || [];
+        const n = Number(upIdx);
+        if (!Number.isNaN(n) && uList[n]) {{
+          ui.highlightedApi = {{
+            i: n,
+            api: uList[n].jni_api_name,
+            slot: uList[n].vtable_offset.replace(/^0x0*/, "0x")
+          }};
+        }}
+      }}
+      const expQ = qs.get("exp");
+      if (expQ && ["ida_header", "ghidra_manifest", "yara_rule", "mcp_bundle"].includes(expQ)) {{
+        ui.exportKey = expQ;
+      }}
+      const tabQ = qs.get("tab");
+      if (tabQ && ["bridge", "graph", "ollvm", "export"].includes(tabQ)) {{
+        ui.activeTab = tabQ;
+        document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === tabQ));
+        ["bridge", "graph", "ollvm", "export"].forEach(t => {{
+          document.getElementById("tab-" + t).classList.toggle("hidden", t !== tabQ);
+        }});
+      }}
+    }})();
 
     renderAll();
   </script>

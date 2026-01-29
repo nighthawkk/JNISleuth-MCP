@@ -8,9 +8,42 @@ import struct
 from .elf_scanner import ElfBinary
 from .models import (
     JNIUpcallSite,
+    NativeSyscallSite,
     ResolvedJNIBinding,
     build_c_jni_signature,
 )
+
+# Common Linux / Android AArch64 syscall numbers (asm-generic/unistd.h)
+AARCH64_SYSCALL_NAMES: dict[int, str] = {
+    48: "faccessat",
+    56: "openat",
+    57: "close",
+    63: "read",
+    64: "write",
+    78: "readlinkat",
+    79: "newfstatat",
+    93: "exit",
+    94: "exit_group",
+    117: "ptrace",
+    129: "kill",
+    131: "tgkill",
+    160: "uname",
+    172: "getpid",
+    173: "getppid",
+    174: "getuid",
+    178: "gettid",
+    198: "socket",
+    203: "connect",
+    206: "sendto",
+    207: "recvfrom",
+    215: "munmap",
+    220: "clone",
+    221: "execve",
+    222: "mmap",
+    226: "mprotect",
+    260: "wait4",
+    279: "memfd_create",
+}
 
 # Complete 233-slot (indices 0..232) Android NDK JNINativeInterface (JNIEnv*) table
 JNI_NATIVE_INTERFACE_ENTRIES: list[tuple[str, str]] = [
@@ -514,13 +547,84 @@ def trace_jni_upcalls(
                         resolved_args=resolved_args,
                     )
                 )
+                # Clear caller-saved argument string bindings (X0-X7) after BLR to avoid stale bleed
+                for clob_r in range(8):
+                    reg_strings.pop(clob_r, None)
+                reg_vtable_slot.pop(rn, None)
 
     return upcalls
+
+
+def scan_inline_syscalls(
+    so_source: str | Path | ElfBinary,
+    fn_offset: int | str,
+    max_instructions: int = 256,
+) -> list[NativeSyscallSite]:
+    """Detects direct inline ARM64 `SVC #0` syscalls and resolves `X8` syscall numbers."""
+    elf = so_source if isinstance(so_source, ElfBinary) else ElfBinary.from_file(so_source)
+    if elf.arch_abi != "arm64-v8a":
+        return []
+    offset_int = int(fn_offset, 16) if isinstance(fn_offset, str) else int(fn_offset)
+    file_off = elf.va_to_offset(offset_int)
+    if file_off is None:
+        file_off = offset_int
+    if file_off < 0 or file_off >= len(elf.data):
+        return []
+
+    fn_va = elf.offset_to_va(file_off)
+    code_end = min(len(elf.data), file_off + max_instructions * 4)
+    code = elf.data[file_off:code_end]
+
+    x8_val: int | None = None
+    sites: list[NativeSyscallSite] = []
+    for step in range(0, len(code) - 3, 4):
+        insn = struct.unpack_from("<I", code, step)[0]
+        cur_off = file_off + step
+        cur_va = fn_va + step
+        if insn == 0xD65F03C0 and step > 0:
+            break
+        if insn == 0x00000000 and step > 0:
+            break
+
+        # MOVZ W8/X8, #imm16 (bits [28:23] == 0b100101, opc == 2, rd == 8)
+        if ((insn >> 23) & 0x3F) == 0x25:
+            rd = insn & 0x1F
+            opc = (insn >> 29) & 0x3
+            if rd == 8 and opc == 2:
+                hw = (insn >> 21) & 0x3
+                imm16 = (insn >> 5) & 0xFFFF
+                x8_val = imm16 << (hw * 16)
+
+        # SVC #0 (0xD4000001)
+        elif insn == 0xD4000001:
+            sc_name = (
+                AARCH64_SYSCALL_NAMES.get(x8_val, f"syscall_{x8_val}")
+                if x8_val is not None
+                else "unknown_svc"
+            )
+            disasm = (
+                f"mov x8, #{x8_val} ; svc #0  // {sc_name}"
+                if x8_val is not None
+                else "svc #0  // inline syscall"
+            )
+            sites.append(
+                NativeSyscallSite(
+                    instruction_va=cur_va,
+                    instruction_offset=cur_off,
+                    syscall_number=x8_val,
+                    syscall_name=sc_name,
+                    disasm=disasm,
+                )
+            )
+            x8_val = None
+
+    return sites
 
 
 def reconstruct_decompiled_c(
     binding: ResolvedJNIBinding,
     elf: ElfBinary | None = None,
+    real_decompiled_c: str | None = None,
 ) -> tuple[str, str, list[JNIUpcallSite]]:
     """Generates both the raw untyped Ghidra C decompilation ('Before') and JNISleuth re-typed C ('After')."""
     upcalls = trace_jni_upcalls(elf, binding.fn_offset) if elf is not None else []
@@ -551,9 +655,22 @@ def reconstruct_decompiled_c(
     ret_c = binding.c_signature.split(" ")[0] if binding.c_signature else "jobject"
     fun_va = binding.fn_va if binding.fn_va >= 0x10000 else (0x00010000 + binding.fn_offset)
 
-    # Check if this is the canonical decryptPayload pattern (GetStringUTFChars + GetByteArrayElements + ReleaseStringUTFChars)
+    # If real decompiler output (Ghidra DecompInterface or IDA Hex-Rays) was provided, use it directly
+    if real_decompiled_c:
+        raw_params = ["long *param_1", "undefined8 param_2"] + [
+            f"undefined8 param_{i + 3}" for i in range(len(typed_params) - 2)
+        ]
+        before_lines = [f"long FUN_{fun_va:08x}({', '.join(raw_params)}) {{"]
+        for u in upcalls:
+            before_lines.append(
+                f"  (**(code **)(*param_1 + 0x{u.vtable_offset:x}))(param_1, ...);"
+            )
+        before_lines.append("}")
+        return "\n".join(before_lines), real_decompiled_c, upcalls
+
+    # Canonical reference sample pattern (banker_dropper com.dropper.Core#decryptPayload)
     api_sequence = [u.jni_api_name for u in upcalls]
-    if binding.method_name == "decryptPayload" or api_sequence == [
+    if binding.class_name == "com.dropper.Core" and binding.method_name == "decryptPayload" and api_sequence == [
         "GetStringUTFChars",
         "GetByteArrayElements",
         "ReleaseStringUTFChars",
@@ -584,17 +701,23 @@ def reconstruct_decompiled_c(
         )
         return before_c, after_c, upcalls
 
-    # Generic reconstruction for any native function using its traced upcalls
+    # Honest static vtable-traced C stub for arbitrary binaries when Ghidra/IDA headless isn't attached
     raw_params = ["long *param_1", "undefined8 param_2"] + [
         f"undefined8 param_{i + 3}" for i in range(len(typed_params) - 2)
     ]
-    before_lines = [f"long FUN_{fun_va:08x}({', '.join(raw_params)}) {{"]
+    before_lines = [
+        f"/* Static ARM64 vtable trace @ 0x{binding.fn_offset:06x} (attach Ghidra/IDA for full pseudocode) */",
+        f"long FUN_{fun_va:08x}({', '.join(raw_params)}) {{",
+    ]
     after_param_str = ", ".join(
         f"{pt}{pn}" if pt.endswith("*") else f"{pt} {pn}" for pt, pn in typed_params
     )
-    after_lines = [f"{ret_c} {c_fn_name}({after_param_str}) {{"]
+    after_lines = [
+        f"/* Typed JNI stub from ARM64 vtable analysis ({len(upcalls)} upcalls) */",
+        f"{ret_c} {c_fn_name}({after_param_str}) {{",
+    ]
 
-    for idx, u in enumerate(upcalls):
+    for u in upcalls:
         before_lines.append(
             f"  (**(code **)(*param_1 + 0x{u.vtable_offset:x}))(param_1, ...);"
         )

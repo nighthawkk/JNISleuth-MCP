@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import re
@@ -327,6 +328,57 @@ def load_dynamic_dobby_trace(trace_path: str | Path) -> list[dict[str, Any]]:
     return []
 
 
+def _extract_findclass_table_hints(elf: ElfBinary) -> dict[int, str]:
+    """Scans ARM64 code for `FindClass("com/pkg/Class")` paired with `ADRP+ADD` table addresses to disambiguate R8 collisions."""
+    hints: dict[int, str] = {}
+    if elf.arch_abi != "arm64-v8a":
+        return hints
+
+    exec_regions: list[tuple[int, int, int]] = []
+    text_sec = elf.get_section_by_name(".text")
+    if text_sec and text_sec.sh_size >= 4:
+        exec_regions.append((text_sec.sh_offset, text_sec.sh_size, text_sec.sh_addr))
+    else:
+        for seg in elf.segments:
+            if seg.p_type == PT_LOAD and (seg.p_flags & PF_X) and seg.p_filesz >= 4:
+                exec_regions.append((seg.p_offset, seg.p_filesz, seg.p_vaddr))
+
+    for reg_off, reg_sz, base_va in exec_regions:
+        code = elf.data[reg_off : min(len(elf.data), reg_off + reg_sz)]
+        adrp_pages: dict[int, int] = {}
+        reg_addrs: dict[int, int] = {}
+        last_class_name: str | None = None
+        for rel in range(0, len(code) - 3, 4):
+            insn = struct.unpack_from("<I", code, rel)[0]
+            pc = base_va + rel
+            if (insn & 0x9F000000) == 0x90000000:  # ADRP
+                rd = insn & 0x1F
+                immlo = (insn >> 29) & 0x3
+                immhi = (insn >> 5) & 0x7FFFF
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                adrp_pages[rd] = (pc & ~0xFFF) + (imm << 12)
+            elif (insn & 0xFF800000) == 0x91000000:  # ADD imm12
+                rd = insn & 0x1F
+                rn = (insn >> 5) & 0x1F
+                imm12 = (insn >> 10) & 0xFFF
+                if (insn >> 22) & 0x1:
+                    imm12 <<= 12
+                if rn in adrp_pages:
+                    va = adrp_pages[rn] + imm12
+                    reg_addrs[rd] = va
+                    s = elf.read_cstring_at_va(va)
+                    if s and "/" in s and " " not in s and not s.startswith("("):
+                        last_class_name = class_descriptor_to_java_name(s)
+            elif (insn & 0xFFC00000) == 0xF9400000:  # LDR Xt, [Xn, #imm]
+                imm_bytes = ((insn >> 10) & 0xFFF) * 8
+                # RegisterNatives (+0x6b8): X2 holds const JNINativeMethod *methods
+                if imm_bytes == 0x6B8 and last_class_name and 2 in reg_addrs:
+                    hints[reg_addrs[2]] = last_class_name
+    return hints
+
+
 def correlate_jni_bindings(
     dex_methods: list[DexNativeMethod],
     elf_binaries: list[ElfBinary],
@@ -344,15 +396,20 @@ def correlate_jni_bindings(
         ("connectRaw", 1): "port",
     }
 
-    # Pre-index exports and triplets across all ELF files
+    # Pre-index exports and triplets across all ELF files (preserving multiple class candidates for R8 collisions)
     exports_by_sym: dict[str, tuple[ElfBinary, int]] = {}
-    triplets_by_key: dict[tuple[str, str], tuple[ElfBinary, JNITripletCandidate]] = {}
+    triplets_by_key: dict[tuple[str, str], list[tuple[ElfBinary, JNITripletCandidate]]] = {}
 
     for elf in elf_binaries:
+        table_class_hints = _extract_findclass_table_hints(elf)
         for sym in elf.get_exported_jni_symbols():
             exports_by_sym[sym.name] = (elf, sym.st_value)
         for triplet in scan_elf_jni_triplets(elf):
-            triplets_by_key[(triplet.method_name, triplet.jni_signature)] = (elf, triplet)
+            if triplet.target_class is None and triplet.table_va in table_class_hints:
+                triplet.target_class = table_class_hints[triplet.table_va]
+            triplets_by_key.setdefault(
+                (triplet.method_name, triplet.jni_signature), []
+            ).append((elf, triplet))
 
     # Pre-index dynamic trace entries
     dyn_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -373,6 +430,7 @@ def correlate_jni_bindings(
     default_arch = default_elf.arch_abi if default_elf else "arm64-v8a"
 
     resolved: list[ResolvedJNIBinding] = []
+    consumed_triplets: set[tuple[str, int]] = set()
     for dm in dex_methods:
         p_names = [
             param_name_presets.get((dm.method_name, i), f"arg{i + 1}")
@@ -415,10 +473,29 @@ def correlate_jni_bindings(
             )
             continue
 
-        # 2. Check static JNINativeMethod triplet table (.rodata / .data.rel.ro)
-        matched_triplet = triplets_by_key.get((dm.method_name, dm.jni_signature))
+        # 2. Check static JNINativeMethod triplet table (.rodata / .data.rel.ro / PT_LOAD)
+        triplet_candidates = triplets_by_key.get((dm.method_name, dm.jni_signature), [])
+        matched_triplet: tuple[ElfBinary, JNITripletCandidate] | None = None
+        if triplet_candidates:
+            # Prefer exact FindClass-disambiguated match when multiple classes share obfuscated names (e.g. R8 `a()`)
+            for cand_elf, cand_t in triplet_candidates:
+                if cand_t.target_class == dm.class_name:
+                    matched_triplet = (cand_elf, cand_t)
+                    break
+            if matched_triplet is None:
+                for cand_elf, cand_t in triplet_candidates:
+                    if (cand_elf.name, cand_t.fn_file_offset) not in consumed_triplets:
+                        matched_triplet = (cand_elf, cand_t)
+                        break
+            if matched_triplet is None:
+                matched_triplet = triplet_candidates[0]
+
         if matched_triplet is not None:
             elf, triplet = matched_triplet
+            consumed_triplets.add((elf.name, triplet.fn_file_offset))
+            res_mode = triplet.resolution_source
+            if "RELR" in elf.relocation_formats and "RELR" not in res_mode:
+                res_mode = f"{res_mode} + RELR"
             resolved.append(
                 ResolvedJNIBinding(
                     class_name=dm.class_name,
@@ -429,7 +506,7 @@ def correlate_jni_bindings(
                     arch=elf.arch_abi,
                     fn_offset=triplet.fn_file_offset,
                     fn_va=triplet.fn_va,
-                    resolution_mode=triplet.resolution_source,
+                    resolution_mode=res_mode,
                     table_offset=triplet.table_file_offset,
                     is_static=dm.is_static,
                     c_function_name=c_fn_name,
@@ -440,7 +517,7 @@ def correlate_jni_bindings(
             )
             continue
 
-        # 3. Check dynamic Dobby trace
+        # 3. Check dynamic trace (Dobby / Frida)
         dyn_entry = dyn_by_key.get(
             (dm.class_name, dm.method_name, dm.jni_signature)
         ) or dyn_by_name_sig.get((dm.method_name, dm.jni_signature))
@@ -459,7 +536,7 @@ def correlate_jni_bindings(
                     arch=default_arch,
                     fn_offset=fn_off,
                     fn_va=fn_va,
-                    resolution_mode="Dynamic (Dobby)",
+                    resolution_mode=dyn_entry.get("resolution_mode", "Dynamic (Dobby)"),
                     table_offset=None,
                     is_static=dm.is_static,
                     c_function_name=c_fn_name,
@@ -472,13 +549,44 @@ def correlate_jni_bindings(
     return resolved
 
 
+def _extract_elfs_and_traces_from_zip(
+    zf: zipfile.ZipFile,
+    arch: str,
+    include_embedded_dobby_trace: bool,
+    prefix: str = "",
+) -> tuple[list[ElfBinary], list[dict[str, Any]]]:
+    elfs: list[ElfBinary] = []
+    traces: list[dict[str, Any]] = []
+    for member in sorted(zf.namelist()):
+        if member.startswith(f"lib/{arch}/") and member.endswith(".so"):
+            so_bytes = zf.read(member)
+            if so_bytes[:4] == b"\x7fELF":
+                elfs.append(
+                    ElfBinary(
+                        so_bytes,
+                        name=Path(member).name,
+                        path=f"{prefix}{member}" if prefix else member,
+                    )
+                )
+        elif include_embedded_dobby_trace and member.endswith("register_natives.json"):
+            try:
+                raw_json = json.loads(zf.read(member).decode("utf-8"))
+                if isinstance(raw_json, dict):
+                    traces.extend(raw_json.get("registrations", []))
+                elif isinstance(raw_json, list):
+                    traces.extend(raw_json)
+            except (ValueError, UnicodeDecodeError):
+                pass
+    return elfs, traces
+
+
 def analyze_apk_bundle(
     apk_path: str | Path,
     arch: str = "arm64-v8a",
     dynamic_trace_path: str | Path | None = None,
     include_embedded_dobby_trace: bool = True,
 ) -> dict[str, Any]:
-    """Performs full Stage 1 static + dynamic JNI bridge recovery on an APK archive."""
+    """Performs full Stage 1 static + dynamic JNI bridge recovery on an APK or Split-APK bundle (`.apks` / `.xapk`)."""
     target = Path(apk_path)
     dex_methods, dex_count = parse_dex_Or_apk(target)
 
@@ -487,24 +595,25 @@ def analyze_apk_bundle(
 
     if zipfile.is_zipfile(target):
         with zipfile.ZipFile(target, "r") as zf:
-            for member in sorted(zf.namelist()):
-                if member.startswith(f"lib/{arch}/") and member.endswith(".so"):
-                    so_bytes = zf.read(member)
-                    elf_binaries.append(
-                        ElfBinary(so_bytes, name=Path(member).name, path=member)
-                    )
-                elif (
-                    include_embedded_dobby_trace
-                    and member.endswith("register_natives.json")
-                ):
-                    try:
-                        raw_json = json.loads(zf.read(member).decode("utf-8"))
-                        if isinstance(raw_json, dict):
-                            embedded_trace.extend(raw_json.get("registrations", []))
-                        elif isinstance(raw_json, list):
-                            embedded_trace.extend(raw_json)
-                    except (ValueError, UnicodeDecodeError):
-                        pass
+            elf_binaries, embedded_trace = _extract_elfs_and_traces_from_zip(
+                zf, arch=arch, include_embedded_dobby_trace=include_embedded_dobby_trace
+            )
+            # Split-APK / XAPK bundle support: inspect nested *.apk archives for lib/<arch>/*.so
+            if not elf_binaries:
+                for member in sorted(zf.namelist()):
+                    if member.endswith(".apk"):
+                        try:
+                            with zipfile.ZipFile(io.BytesIO(zf.read(member)), "r") as inner_zf:
+                                inner_elfs, inner_traces = _extract_elfs_and_traces_from_zip(
+                                    inner_zf,
+                                    arch=arch,
+                                    include_embedded_dobby_trace=include_embedded_dobby_trace,
+                                    prefix=f"{Path(member).name}!/",
+                                )
+                                elf_binaries.extend(inner_elfs)
+                                embedded_trace.extend(inner_traces)
+                        except zipfile.BadZipFile:
+                            continue
 
     external_trace = (
         load_dynamic_dobby_trace(dynamic_trace_path) if dynamic_trace_path else embedded_trace
@@ -514,6 +623,13 @@ def analyze_apk_bundle(
     all_bindings = correlate_jni_bindings(
         dex_methods, elf_binaries, dynamic_trace=external_trace
     )
+
+    resolved_keys = {(b.class_name, b.method_name, b.jni_signature) for b in all_bindings}
+    unresolved_methods = [
+        dm
+        for dm in dex_methods
+        if (dm.class_name, dm.method_name, dm.jni_signature) not in resolved_keys
+    ]
 
     exported_count = sum(len(e.get_exported_jni_symbols()) for e in elf_binaries)
     table_offsets = sorted(
@@ -530,10 +646,14 @@ def analyze_apk_bundle(
         "dex_count": dex_count,
         "dex_methods": dex_methods,
         "elf_binaries": elf_binaries,
+        "elf_relocation_formats": {
+            e.name: list(e.relocation_formats) for e in elf_binaries
+        },
         "exported_jni_symbol_count": exported_count,
         "static_resolved_count": len(static_only_bindings),
         "dynamic_resolved_count": len(all_bindings) - len(static_only_bindings),
         "unresolved_static_count": len(dex_methods) - len(static_only_bindings),
+        "unresolved_methods": unresolved_methods,
         "table_offsets": table_offsets,
         "bindings": all_bindings,
     }

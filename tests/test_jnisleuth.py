@@ -652,6 +652,368 @@ class TestJNISleuthMCP(unittest.TestCase):
                 self.assertEqual(applied["ollvm_xrefs_added"], 5)
                 self.assertEqual(len(mock_xrefs), 5)
 
+    def test_ida_c_header_compiles_cleanly_with_gcc(self) -> None:
+        from jnisleuth.ida_bridge import generate_ida_jni_c_header
+
+        c_hdr = generate_ida_jni_c_header(is_64=True)
+        # Ensure double-declarator regression never recurs
+        self.assertNotIn("(*GetVersion)(*GetVersion)", c_hdr)
+        self.assertIn("jint (*GetVersion)(JNIEnv *env);", c_hdr)
+        self.assertIn("typedef void *va_list;", c_hdr)
+        self.assertIn("typedef union jvalue {", c_hdr)
+
+        gcc = shutil.which("gcc")
+        if gcc:
+            proc = subprocess.run(
+                [gcc, "-x", "c", "-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-"],
+                input=c_hdr,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_ghidra_resolve_script_populates_233_vtable_slots(self) -> None:
+        import types
+        from unittest import mock
+        from jnisleuth.ghidra_bridge import build_ghidra_type_spec
+
+        ghidra_scripts_dir = REPO_ROOT / "ghidra_scripts"
+        if str(ghidra_scripts_dir) not in sys.path:
+            sys.path.insert(0, str(ghidra_scripts_dir))
+        import ResolveJNIBridge  # type: ignore
+
+        added_fields: dict[str, list[str]] = {}
+
+        class FakeStruct:
+            def __init__(self, cat, name, size):
+                self.name = name
+                self.fields: list[str] = []
+                added_fields[name] = self.fields
+
+            def add(self, dt, size, field_name, comment):
+                self.fields.append(field_name)
+
+        class FakeFnDef:
+            def __init__(self, cat, name):
+                self.name = name
+
+            def setReturnType(self, dt):
+                self.ret = dt
+
+        class FakeDTM:
+            def getDataOrganization(self):
+                return types.SimpleNamespace(getPointerSize=lambda: 8)
+
+            def resolve(self, dt, handler):
+                return dt
+
+        fake_dt_ctor = lambda *args, **kwargs: types.SimpleNamespace(args=args)
+        with mock.patch.multiple(
+            ResolveJNIBridge,
+            CategoryPath=fake_dt_ctor,
+            PointerDataType=fake_dt_ctor,
+            TypedefDataType=fake_dt_ctor,
+            StructureDataType=FakeStruct,
+            FunctionDefinitionDataType=FakeFnDef,
+            VoidDataType=types.SimpleNamespace(dataType="void"),
+            CharDataType=types.SimpleNamespace(dataType="char"),
+            UnsignedCharDataType=types.SimpleNamespace(dataType="uchar"),
+            UnsignedShortDataType=types.SimpleNamespace(dataType="ushort"),
+            ShortDataType=types.SimpleNamespace(dataType="short"),
+            IntegerDataType=types.SimpleNamespace(dataType="int"),
+            LongLongDataType=types.SimpleNamespace(dataType="longlong"),
+            FloatDataType=types.SimpleNamespace(dataType="float"),
+            DoubleDataType=types.SimpleNamespace(dataType="double"),
+            create=True,
+        ):
+            resolved = ResolveJNIBridge.build_jni_datatypes(
+                FakeDTM(), type_spec=build_ghidra_type_spec()
+            )
+            self.assertIn("JNIEnv *", resolved)
+            self.assertIn("JavaVM *", resolved)
+            self.assertEqual(len(added_fields["JNINativeInterface_"]), 233)
+            self.assertEqual(len(added_fields["JNIInvokeInterface_"]), 8)
+            self.assertIn("GetStringUTFChars", added_fields["JNINativeInterface_"])
+            self.assertIn("RegisterNatives", added_fields["JNINativeInterface_"])
+
+    def test_elf_pt_dynamic_and_relr_decoding_when_sectionless(self) -> None:
+        from jnisleuth.elf_scanner import (
+            DT_HASH,
+            DT_INIT_ARRAY,
+            DT_INIT_ARRAYSZ,
+            DT_NULL,
+            DT_RELR,
+            DT_RELRSZ,
+            DT_STRSZ,
+            DT_STRTAB,
+            DT_SYMENT,
+            DT_SYMTAB,
+            ELFCLASS64,
+            EM_AARCH64,
+            PF_W,
+            PT_DYNAMIC,
+        )
+
+        # Construct a sectionless ELF64 (e_shnum=0) with PT_LOAD + PT_DYNAMIC containing
+        # DT_SYMTAB (JNI_OnLoad), DT_STRTAB, DT_HASH, DT_INIT_ARRAY, and DT_RELR!
+        img = bytearray(0x5000)
+        img[0:4] = ELF_MAGIC
+        img[4] = ELFCLASS64
+        img[5] = 1
+        img[6] = 1
+        # ELF64 header: e_phoff=64, e_shoff=0, e_phentsize=56, e_phnum=3, e_shnum=0
+        struct.pack_into(
+            "<HHIQQQIHHHHHH",
+            img,
+            16,
+            3,
+            EM_AARCH64,
+            1,
+            0x1000,
+            64,
+            0,
+            0,
+            64,
+            56,
+            3,
+            64,
+            0,
+            0,
+        )
+        # PHDR 0: PT_LOAD R|X 0x1000..0x2000
+        struct.pack_into("<IIQQQQQQ", img, 64, PT_LOAD, PF_R | PF_X, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000)
+        # PHDR 1: PT_LOAD R|W 0x2000..0x4800
+        struct.pack_into("<IIQQQQQQ", img, 120, PT_LOAD, PF_R | PF_W, 0x2000, 0x2000, 0x2000, 0x2800, 0x2800, 0x1000)
+        # PHDR 2: PT_DYNAMIC @ 0x3000 (size 0x200)
+        struct.pack_into("<IIQQQQQQ", img, 176, PT_DYNAMIC, PF_R | PF_W, 0x3000, 0x3000, 0x3000, 0x200, 0x200, 8)
+
+        # Strings in .rodata-like region at 0x2100
+        img[0x2100 : 0x2100 + 11] = b"secretExec\x00"
+        img[0x2120 : 0x2120 + 21] = b"(Ljava/lang/String;)I\x00"
+        # JNINativeMethod triplet at 0x2400 (3 consecutive 8-byte pointers -> RELR base + 2-bit bitmap)
+        struct.pack_into("<QQQ", img, 0x2400, 0x2100, 0x2120, 0x1200)
+        # RELR table at 0x2500: entry0 = 0x2400 (even base), entry1 = (0b11 << 1) | 1 = 0x7 (covers +8 and +16)
+        struct.pack_into("<QQ", img, 0x2500, 0x2400, 0x7)
+
+        # .init_array at 0x2600 containing constructor 0x1300
+        struct.pack_into("<Q", img, 0x2600, 0x1300)
+
+        # DT_STRTAB at 0x2800, DT_SYMTAB at 0x2700 (2 symbols: null + JNI_OnLoad @ 0x1400), DT_HASH at 0x2900
+        dynstr = b"\x00JNI_OnLoad\x00"
+        img[0x2800 : 0x2800 + len(dynstr)] = dynstr
+        # Symbol 1 (offset 0x2700 + 24): st_name=1, st_info=0x12, st_other=0, st_shndx=1, st_value=0x1400, st_size=0x40
+        struct.pack_into("<IBBHQQ", img, 0x2700 + 24, 1, 0x12, 0, 1, 0x1400, 0x40)
+        # DT_HASH: nbucket=1, nchain=2
+        struct.pack_into("<II", img, 0x2900, 1, 2)
+
+        dyn_entries = [
+            (DT_SYMTAB, 0x2700),
+            (DT_STRTAB, 0x2800),
+            (DT_STRSZ, len(dynstr)),
+            (DT_SYMENT, 24),
+            (DT_HASH, 0x2900),
+            (DT_RELR, 0x2500),
+            (DT_RELRSZ, 16),
+            (DT_INIT_ARRAY, 0x2600),
+            (DT_INIT_ARRAYSZ, 8),
+            (DT_NULL, 0),
+        ]
+        for idx, (tag, val) in enumerate(dyn_entries):
+            struct.pack_into("<qQ", img, 0x3000 + idx * 16, tag, val)
+
+        elf = ElfBinary(bytes(img), name="librelr_sectionless.so")
+        self.assertEqual(len(elf.sections), 0)
+        self.assertIn("RELR", elf.relocation_formats)
+        self.assertEqual(elf.relr_offsets, {0x2400, 0x2408, 0x2410})
+        self.assertEqual(elf.find_jni_onload_offset(), 0x1400)
+        self.assertEqual(elf.init_array_addrs, [0x1300])
+
+        triplets = scan_elf_jni_triplets(elf)
+        self.assertEqual(len(triplets), 1)
+        self.assertEqual(triplets[0].method_name, "secretExec")
+        self.assertEqual(triplets[0].fn_file_offset, 0x1200)
+
+    def test_split_apk_auto_ollvm_and_inline_svc_syscalls(self) -> None:
+        import zipfile
+        from jnisleuth.ollvm_resolver import discover_ollvm_candidate_offsets
+        from jnisleuth.vtable_analyzer import scan_inline_syscalls
+
+        # 1. Verify auto OLLVM discovery finds 0x5200 without hardcoding
+        elf = ElfBinary.from_file(self.so_path)
+        discovered = discover_ollvm_candidate_offsets(elf)
+        self.assertTrue(len(discovered) >= 1)
+        from jnisleuth.mcp_server import resolve_ollvm_indirect_branches
+
+        auto_ollvm = resolve_ollvm_indirect_branches(str(self.so_path), fn_offset="auto")
+        self.assertEqual(auto_ollvm["indirect_branch_count"], 2)
+
+        # 2. Verify inline ARM64 SVC #0 syscall detector (MOVZ X8, #117 ; SVC #0 -> ptrace)
+        raw_so = bytearray(self.so_path.read_bytes())
+        svc_seq = [
+            _arm64_movz(8, 117, 0),  # movz x8, #117 (ptrace)
+            0xD4000001,              # svc #0
+            _arm64_movz(8, 279, 0),  # movz x8, #279 (memfd_create)
+            0xD4000001,              # svc #0
+            ARM64_RET,
+        ]
+        for i, w in enumerate(svc_seq):
+            struct.pack_into("<I", raw_so, 0x001600 + i * 4, w)
+        svc_elf = ElfBinary(bytes(raw_so), name="libsvc.so")
+        syscalls = scan_inline_syscalls(svc_elf, 0x001600)
+        self.assertEqual([s.syscall_name for s in syscalls], ["ptrace", "memfd_create"])
+
+        # 3. Verify Split-APK (.apks bundle containing base.apk + split_config.arm64_v8a.apk)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_p = Path(tmpdir)
+            base_apk = tmp_p / "base.apk"
+            abi_apk = tmp_p / "split_config.arm64_v8a.apk"
+            bundle_apks = tmp_p / "sample_bundle.apks"
+
+            with zipfile.ZipFile(self.apk_path, "r") as src_zf:
+                with zipfile.ZipFile(base_apk, "w") as b_zf:
+                    for name in src_zf.namelist():
+                        if name.endswith(".dex"):
+                            b_zf.writestr(name, src_zf.read(name))
+                with zipfile.ZipFile(abi_apk, "w") as a_zf:
+                    for name in src_zf.namelist():
+                        if name.startswith("lib/arm64-v8a/") or name.endswith("register_natives.json"):
+                            a_zf.writestr(name, src_zf.read(name))
+
+            with zipfile.ZipFile(bundle_apks, "w") as out_zf:
+                out_zf.write(base_apk, "base.apk")
+                out_zf.write(abi_apk, "split_config.arm64_v8a.apk")
+
+            split_report = analyze_apk_bundle(bundle_apks, arch="arm64-v8a")
+            self.assertEqual(split_report["dex_count"], 3)
+            self.assertEqual(len(split_report["bindings"]), 14)
+
+    def test_html_report_and_local_ui_server_endpoints(self) -> None:
+        import threading
+        import urllib.request
+        from jnisleuth.ui_server import create_ui_server
+
+        # 1. Test CLI --html-report export
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_out = Path(tmpdir) / "studio_report.html"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(
+                    ["scan", "--apk", str(self.apk_path), "--html-report", str(html_out)]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(html_out.exists())
+            html_text = html_out.read_text(encoding="utf-8")
+            self.assertIn("JNISleuth Studio", html_text)
+            self.assertIn("com.dropper.Core", html_text)
+            # Must be zero-CDN offline HTML
+            self.assertNotIn("https://cdn.", html_text)
+            self.assertNotIn("gstatic.com", html_text)
+
+        # 2. Test local `jnisleuth ui` HTTP server endpoints end-to-end
+        server, state = create_ui_server(
+            host="127.0.0.1",
+            port=0,
+            initial_apk=self.apk_path,
+            arch="arm64-v8a",
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = server.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+
+            with urllib.request.urlopen(f"{base_url}/", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                page = r.read().decode("utf-8")
+                self.assertIn("JNISleuth Studio", page)
+                self.assertIn("const INTERACTIVE_API = true;", page)
+
+            with urllib.request.urlopen(f"{base_url}/api/health", timeout=5) as r:
+                health = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(health["version"], "0.3.0")
+
+            with urllib.request.urlopen(f"{base_url}/api/report", timeout=5) as r:
+                rep = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(rep["bindings"]), 14)
+                self.assertEqual(rep["stats"]["ollvm_branch_count"], 2)
+
+            with urllib.request.urlopen(f"{base_url}/api/export/ida-header", timeout=5) as r:
+                ida_h = r.read().decode("utf-8")
+                self.assertIn("jint (*GetVersion)(JNIEnv *env);", ida_h)
+
+            with urllib.request.urlopen(f"{base_url}/api/export/yara", timeout=5) as r:
+                yar = r.read().decode("utf-8")
+                self.assertIn("rule Android_JNI_", yar)
+
+            with urllib.request.urlopen(f"{base_url}/api/export/patched-so", timeout=5) as r:
+                patched_bytes = r.read()
+                self.assertEqual(patched_bytes[:4], b"\x7fELF")
+
+            # Test multipart POST /api/upload with real APK bytes
+            boundary = "----JNISleuthTestBoundary98765"
+            apk_bytes = self.apk_path.read_bytes()
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="arch"\r\n\r\n'
+                f"arm64-v8a\r\n"
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="uploaded.apk"\r\n'
+                f"Content-Type: application/vnd.android.package-archive\r\n\r\n"
+            ).encode("utf-8") + apk_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/api/upload",
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                up_res = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(up_res["target_name"], "uploaded.apk")
+                self.assertEqual(len(up_res["bindings"]), 14)
+        finally:
+            server.shutdown()
+            server.server_close()
+            state.close()
+
+    def test_mcp_clean_tool_count_resources_and_prompt_safety(self) -> None:
+        if hasattr(mcp, "handle_jsonrpc_request"):
+            list_resp = mcp.handle_jsonrpc_request(
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}
+            )
+            tools = list_resp["result"]["tools"]
+            # Exactly 8 crisp tools (no duplicate alias bloat)
+            self.assertEqual(len(tools), 8)
+            tool_names = {t["name"] for t in tools}
+            self.assertIn("generate_html_report", tool_names)
+            self.assertNotIn("list_jni_methods", tool_names)
+
+            # Populate session cache and query MCP resources/list + resources/read
+            resolve_apk_jni_map(str(self.apk_path))
+            res_list = mcp.handle_jsonrpc_request(
+                {"jsonrpc": "2.0", "id": 11, "method": "resources/list", "params": {}}
+            )
+            uris = [r["uri"] for r in res_list["result"]["resources"]]
+            target_uri = f"jnisleuth://session/{self.apk_path.name}/bindings"
+            self.assertIn(target_uri, uris)
+
+            res_read = mcp.handle_jsonrpc_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "resources/read",
+                    "params": {"uri": target_uri},
+                }
+            )
+            res_payload = json.loads(res_read["result"]["contents"][0]["text"])
+            self.assertEqual(res_payload["declared_native_count"], 14)
+
+        # Verify untrusted binary string safety tag on extract_jni_onload_strings
+        str_res = extract_jni_onload_strings(str(self.so_path))
+        self.assertTrue(str_res["untrusted_binary_strings"])
+        self.assertIn("safety_note", str_res)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,8 +34,8 @@ except ImportError:
     IN_GHIDRA = False
 
 
-def build_jni_datatypes(dtm):
-    """Creates /JNI category typedefs, JNINativeMethod, JNINativeInterface_, and JNIEnv* in Ghidra."""
+def build_jni_datatypes(dtm, type_spec=None):
+    """Creates /JNI category typedefs, JNINativeMethod, full 233-slot JNINativeInterface_, JNIEnv*, and JavaVM* in Ghidra."""
     cat = CategoryPath("/JNI")
     ptr_size = dtm.getDataOrganization().getPointerSize()
 
@@ -72,6 +72,8 @@ def build_jni_datatypes(dtm):
         "jweak",
         "jfieldID",
         "jmethodID",
+        "va_list",
+        "jvalue",
     ):
         primitives[handle_name] = TypedefDataType(cat, handle_name, void_ptr)
 
@@ -86,11 +88,60 @@ def build_jni_datatypes(dtm):
     native_method_struct.add(void_ptr, ptr_size, "fnPtr", "Native function pointer")
     resolved_types["JNINativeMethod"] = dtm.resolve(native_method_struct, None)
 
-    # Create JNINativeInterface_ vtable struct (233 slots)
+    # Populate all 233 JNINativeInterface_ vtable slots so (*env)->GetStringUTFChars resolves in decompiler
+    structs_spec = (type_spec or {}).get("structs", {})
+    native_iface_entries = structs_spec.get("JNINativeInterface_", [])
     jni_iface = StructureDataType(cat, "JNINativeInterface_", 0)
-    jni_env_ptr = PointerDataType(PointerDataType(jni_iface, ptr_size), ptr_size)
+    if native_iface_entries:
+        for entry in native_iface_entries:
+            slot_name = entry.get("name", "reserved")
+            proto_str = entry.get("prototype", "")
+            if slot_name.startswith("reserved"):
+                jni_iface.add(void_ptr, ptr_size, slot_name, proto_str)
+            else:
+                fn_def = FunctionDefinitionDataType(cat, "pfn_" + slot_name)
+                fn_def.setReturnType(void_ptr)
+                fn_ptr_dt = PointerDataType(fn_def, ptr_size)
+                jni_iface.add(fn_ptr_dt, ptr_size, slot_name, proto_str)
+    else:
+        for idx in range(233):
+            jni_iface.add(void_ptr, ptr_size, "slot_%d" % idx, "JNIEnv vtable slot %d" % idx)
+
+    resolved_iface = dtm.resolve(jni_iface, None)
+    jni_env_typedef = TypedefDataType(
+        cat, "JNIEnv", PointerDataType(resolved_iface, ptr_size)
+    )
+    resolved_jni_env = dtm.resolve(jni_env_typedef, None)
+    resolved_types["JNIEnv"] = resolved_jni_env
     resolved_types["JNIEnv *"] = dtm.resolve(
-        TypedefDataType(cat, "JNIEnv_ptr", jni_env_ptr), None
+        PointerDataType(resolved_jni_env, ptr_size), None
+    )
+
+    # Populate JNIInvokeInterface_ (JavaVM*) vtable slots
+    invoke_entries = structs_spec.get("JNIInvokeInterface_", [])
+    invoke_iface = StructureDataType(cat, "JNIInvokeInterface_", 0)
+    if invoke_entries:
+        for entry in invoke_entries:
+            slot_name = entry.get("name", "reserved")
+            proto_str = entry.get("prototype", "")
+            if slot_name.startswith("reserved"):
+                invoke_iface.add(void_ptr, ptr_size, slot_name, proto_str)
+            else:
+                fn_def = FunctionDefinitionDataType(cat, "pfn_vm_" + slot_name)
+                fn_def.setReturnType(resolved_types["jint"])
+                invoke_iface.add(PointerDataType(fn_def, ptr_size), ptr_size, slot_name, proto_str)
+    else:
+        for idx in range(8):
+            invoke_iface.add(void_ptr, ptr_size, "vm_slot_%d" % idx, "JavaVM vtable slot %d" % idx)
+
+    resolved_invoke = dtm.resolve(invoke_iface, None)
+    javavm_typedef = TypedefDataType(
+        cat, "JavaVM", PointerDataType(resolved_invoke, ptr_size)
+    )
+    resolved_javavm = dtm.resolve(javavm_typedef, None)
+    resolved_types["JavaVM"] = resolved_javavm
+    resolved_types["JavaVM *"] = dtm.resolve(
+        PointerDataType(resolved_javavm, ptr_size), None
     )
 
     return resolved_types
@@ -102,10 +153,14 @@ def apply_jnisleuth_manifest(manifest_path):
         manifest = json.load(f)
 
     if not IN_GHIDRA:
+        native_slots = len(
+            manifest.get("types", {}).get("structs", {}).get("JNINativeInterface_", [])
+        )
         return {
             "applied": False,
             "reason": "Not running inside Ghidra JVM",
             "functions": len(manifest.get("functions", [])),
+            "jni_vtable_slots": native_slots,
         }
 
     dtm = currentProgram.getDataTypeManager()
@@ -113,8 +168,9 @@ def apply_jnisleuth_manifest(manifest_path):
     image_base = currentProgram.getImageBase()
 
     tx_id = currentProgram.startTransaction("JNISleuth Type & Signature Sync")
+    applied_funcs = 0
     try:
-        types = build_jni_datatypes(dtm)
+        types = build_jni_datatypes(dtm, type_spec=manifest.get("types"))
         for fn_entry in manifest.get("functions", []):
             off_int = int(fn_entry.get("fn_offset_int", 0))
             c_name = fn_entry.get("c_function_name", "Java_unknown")
@@ -143,8 +199,16 @@ def apply_jnisleuth_manifest(manifest_path):
                     SourceType.USER_DEFINED,
                     params,
                 )
+            applied_funcs += 1
     finally:
         currentProgram.endTransaction(tx_id, True)
+    return {
+        "applied": True,
+        "functions": applied_funcs,
+        "jni_vtable_slots": len(
+            manifest.get("types", {}).get("structs", {}).get("JNINativeInterface_", [])
+        ),
+    }
 
 
 if __name__ == "__main__":

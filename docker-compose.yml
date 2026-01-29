@@ -1,0 +1,32 @@
+services:
+  jnisleuth-studio:
+    build: .
+    container_name: jnisleuth-studio
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./samples:/work/samples:ro
+    command:
+      - "ui"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8765"
+      - "--apk"
+      - "/work/samples/banker_dropper.apk"
+
+  jnisleuth-mcp-http:
+    build: .
+    container_name: jnisleuth-mcp-http
+    ports:
+      - "127.0.0.1:8766:8766"
+    volumes:
+      - ./samples:/work/samples:ro
+    command:
+      - "mcp"
+      - "--transport"
+      - "http"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8766"

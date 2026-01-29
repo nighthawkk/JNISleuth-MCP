@@ -931,7 +931,8 @@ class TestJNISleuthMCP(unittest.TestCase):
 
             with urllib.request.urlopen(f"{base_url}/api/health", timeout=5) as r:
                 health = json.loads(r.read().decode("utf-8"))
-                self.assertEqual(health["version"], "0.3.0")
+                self.assertEqual(health["version"], "0.4.0")
+                self.assertIn(health["emulation_engine"], ("unicorn", "pure-arm64"))
 
             with urllib.request.urlopen(f"{base_url}/api/report", timeout=5) as r:
                 rep = json.loads(r.read().decode("utf-8"))
@@ -983,10 +984,11 @@ class TestJNISleuthMCP(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}
             )
             tools = list_resp["result"]["tools"]
-            # Exactly 8 crisp tools (no duplicate alias bloat)
-            self.assertEqual(len(tools), 8)
+            # Exactly 9 crisp tools (no duplicate alias bloat)
+            self.assertEqual(len(tools), 9)
             tool_names = {t["name"] for t in tools}
             self.assertIn("generate_html_report", tool_names)
+            self.assertIn("emulate_jni_onload", tool_names)
             self.assertNotIn("list_jni_methods", tool_names)
 
             # Populate session cache and query MCP resources/list + resources/read
@@ -1013,6 +1015,276 @@ class TestJNISleuthMCP(unittest.TestCase):
         str_res = extract_jni_onload_strings(str(self.so_path))
         self.assertTrue(str_res["untrusted_binary_strings"])
         self.assertIn("safety_note", str_res)
+
+    def test_arm64_emulator_init_array_xor_and_jni_onload_register_natives(self) -> None:
+        from jnisleuth.elf_scanner import (
+            DT_HASH,
+            DT_INIT_ARRAY,
+            DT_INIT_ARRAYSZ,
+            DT_NULL,
+            DT_STRSZ,
+            DT_STRTAB,
+            DT_SYMENT,
+            DT_SYMTAB,
+            ELFCLASS64,
+            EM_AARCH64,
+            PF_W,
+            PT_DYNAMIC,
+        )
+        from jnisleuth.emulator import emulate_jni_onload, is_unicorn_available
+        from jnisleuth.sample_generator import _arm64_adrp, _arm64_mov_reg
+
+        # Build a realistic ARM64 ELF64 binary with:
+        # 1. `.init_array` constructor @ 0x1000 that XOR-decrypts a C2 URL in writable .data @ 0x2000 (key 0x5A)
+        # 2. `JNI_OnLoad(JavaVM *vm, void*)` @ 0x1200 that calls:
+        #    (*vm)->GetEnv(vm, &env, 0x10006), (*env)->FindClass(env, "com/packed/Vault"),
+        #    builds JNINativeMethod{"unlockSecret", "(Ljava/lang/String;)[B", 0x1800} on the stack,
+        #    invokes (*env)->RegisterNatives(env, clazz, &stack_methods, 1), and triggers SVC #0 (ptrace=117).
+        img = bytearray(0x4000)
+        img[0:4] = ELF_MAGIC
+        img[4] = ELFCLASS64
+        img[5] = 1
+        img[6] = 1
+        struct.pack_into(
+            "<HHIQQQIHHHHHH",
+            img,
+            16,
+            3,
+            EM_AARCH64,
+            1,
+            0x1000,
+            64,
+            0,
+            0,
+            64,
+            56,
+            3,
+            64,
+            0,
+            0,
+        )
+        struct.pack_into("<IIQQQQQQ", img, 64, PT_LOAD, PF_R | PF_X, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000)
+        struct.pack_into("<IIQQQQQQ", img, 120, PT_LOAD, PF_R | PF_W, 0x2000, 0x2000, 0x2000, 0x1800, 0x1800, 0x1000)
+        struct.pack_into("<IIQQQQQQ", img, 176, PT_DYNAMIC, PF_R | PF_W, 0x3000, 0x3000, 0x3000, 0x200, 0x200, 8)
+
+        # Writable .data strings
+        plain_c2 = b"https://emu-c2.example/v4/gate"
+        enc_c2 = bytes(b ^ 0x5A for b in plain_c2) + b"\x00"
+        img[0x2000 : 0x2000 + len(enc_c2)] = enc_c2
+        img[0x2100 : 0x2100 + 17] = b"com/packed/Vault\x00"
+        img[0x2120 : 0x2120 + 13] = b"unlockSecret\x00"
+        img[0x2140 : 0x2140 + 23] = b"(Ljava/lang/String;)[B\x00"
+
+        # Helper ARM64 encoders for the test binary
+        def _ldr_b_uimm(rt: int, rn: int, imm: int) -> int:
+            return 0x39400000 | ((imm & 0xFFF) << 10) | (rn << 5) | rt
+
+        def _str_b_post(rt: int, rn: int, imm9: int) -> int:
+            return 0x38000400 | ((imm9 & 0x1FF) << 12) | (rn << 5) | rt
+
+        def _eor_reg32(rd: int, rn: int, rm: int) -> int:
+            return 0x4A000000 | (rm << 16) | (rn << 5) | rd
+
+        def _cbz32(rt: int, rel_insns: int) -> int:
+            return 0x34000000 | (((rel_insns) & 0x7FFFF) << 5) | rt
+
+        def _b_rel(rel_insns: int) -> int:
+            return 0x14000000 | (rel_insns & 0x03FFFFFF)
+
+        # 1. .init_array XOR loop @ 0x1000
+        init_insns = [
+            _arm64_adrp(1, 0x1000, 0x2000),      # +0:  adrp x1, #0x2000
+            _arm64_add_imm(1, 1, 0x000),         # +4:  add x1, x1, #0
+            _arm64_movz(3, 0x5A, 0),             # +8:  movz w3, #0x5a
+            _ldr_b_uimm(2, 1, 0),                # +12: ldrb w2, [x1]
+            _cbz32(2, 4),                        # +16: cbz w2, +16 (-> RET @ +32)
+            _eor_reg32(2, 2, 3),                 # +20: eor w2, w2, w3
+            _str_b_post(2, 1, 1),                # +24: strb w2, [x1], #1
+            _b_rel(-4),                          # +28: b -16 (-> ldrb @ +12)
+            ARM64_RET,                           # +32: ret
+        ]
+        for i, w in enumerate(init_insns):
+            struct.pack_into("<I", img, 0x1000 + i * 4, w)
+
+        # 2. JNI_OnLoad @ 0x1200
+        pc = 0x1200
+        onload_insns: list[int] = []
+
+        def emit(word: int) -> None:
+            nonlocal pc
+            onload_insns.append(word)
+            pc += 4
+
+        emit(0xD10103FF)                                  # sub sp, sp, #64
+        emit(_arm64_str_uimm64(30, 31, 56))               # str x30, [sp, #56]
+        # (*vm)->GetEnv(vm, sp+8, 0x10006) — slot 6 -> offset 0x30
+        emit(_arm64_ldr_uimm64(8, 0, 0))                  # ldr x8, [x0] (JavaVM vtable)
+        emit(_arm64_ldr_uimm64(9, 8, 0x30))               # ldr x9, [x8, #0x30] (GetEnv)
+        emit(_arm64_add_imm(1, 31, 8))                    # add x1, sp, #8
+        emit(_arm64_movz(2, 0x0006, 0))                   # movz x2, #0x0006
+        emit(_arm64_movk(2, 0x0001, 16))                  # movk x2, #0x0001, lsl #16
+        emit(_arm64_blr(9))                               # blr x9
+        emit(_arm64_ldr_uimm64(19, 31, 8))                # ldr x19, [sp, #8] (JNIEnv*)
+        # clazz = (*env)->FindClass(env, "com/packed/Vault") — slot 6 -> offset 0x30
+        emit(_arm64_mov_reg(0, 19))                       # mov x0, x19
+        emit(_arm64_adrp(1, pc, 0x2100))                  # adrp x1, #0x2000
+        emit(_arm64_add_imm(1, 1, 0x100))                 # add x1, x1, #0x100
+        emit(_arm64_ldr_uimm64(8, 19, 0))                 # ldr x8, [x19]
+        emit(_arm64_ldr_uimm64(9, 8, 0x30))               # ldr x9, [x8, #0x30] (FindClass)
+        emit(_arm64_blr(9))                               # blr x9
+        emit(_arm64_mov_reg(20, 0))                       # mov x20, x0 (jclass)
+        # Construct JNINativeMethod on stack at [sp+16..sp+40]
+        emit(_arm64_adrp(10, pc, 0x2120))
+        emit(_arm64_add_imm(10, 10, 0x120))               # x10 = "unlockSecret"
+        emit(_arm64_adrp(11, pc, 0x2140))
+        emit(_arm64_add_imm(11, 11, 0x140))               # x11 = "(Ljava/lang/String;)[B"
+        emit(_arm64_adrp(12, pc, 0x1800))
+        emit(_arm64_add_imm(12, 12, 0x800))               # x12 = fnPtr @ 0x1800
+        emit(_arm64_str_uimm64(10, 31, 16))               # methods[0].name
+        emit(_arm64_str_uimm64(11, 31, 24))               # methods[0].signature
+        emit(_arm64_str_uimm64(12, 31, 32))               # methods[0].fnPtr
+        # (*env)->RegisterNatives(env, clazz, sp+16, 1) — slot 215 -> offset 0x6b8
+        emit(_arm64_mov_reg(0, 19))                       # x0 = env
+        emit(_arm64_mov_reg(1, 20))                       # x1 = clazz
+        emit(_arm64_add_imm(2, 31, 16))                   # x2 = &methods[0]
+        emit(_arm64_movz(3, 1, 0))                        # x3 = 1
+        emit(_arm64_ldr_uimm64(8, 19, 0))
+        emit(_arm64_ldr_uimm64(9, 8, 0x6B8))              # RegisterNatives
+        emit(_arm64_blr(9))
+        # Inline SVC #0 (ptrace = 117)
+        emit(_arm64_movz(8, 117, 0))
+        emit(0xD4000001)                                  # svc #0
+        # Return JNI_VERSION_1_6
+        emit(_arm64_movz(0, 0x0006, 0))
+        emit(_arm64_movk(0, 0x0001, 16))
+        emit(_arm64_ldr_uimm64(30, 31, 56))
+        emit(0x910103FF)                                  # add sp, sp, #64
+        emit(ARM64_RET)
+
+        for i, w in enumerate(onload_insns):
+            struct.pack_into("<I", img, 0x1200 + i * 4, w)
+        struct.pack_into("<I", img, 0x1800, ARM64_RET)
+
+        # .init_array @ 0x2600 -> 0x1000
+        struct.pack_into("<Q", img, 0x2600, 0x1000)
+        # DT_SYMTAB @ 0x2700, DT_STRTAB @ 0x2800 (JNI_OnLoad @ 0x1200), DT_HASH @ 0x2900
+        dynstr = b"\x00JNI_OnLoad\x00"
+        img[0x2800 : 0x2800 + len(dynstr)] = dynstr
+        struct.pack_into("<IBBHQQ", img, 0x2700 + 24, 1, 0x12, 0, 1, 0x1200, len(onload_insns) * 4)
+        struct.pack_into("<II", img, 0x2900, 1, 2)
+
+        dyn_entries = [
+            (DT_SYMTAB, 0x2700),
+            (DT_STRTAB, 0x2800),
+            (DT_STRSZ, len(dynstr)),
+            (DT_SYMENT, 24),
+            (DT_HASH, 0x2900),
+            (DT_INIT_ARRAY, 0x2600),
+            (DT_INIT_ARRAYSZ, 8),
+            (DT_NULL, 0),
+        ]
+        for idx, (tag, val) in enumerate(dyn_entries):
+            struct.pack_into("<qQ", img, 0x3000 + idx * 16, tag, val)
+
+        elf = ElfBinary(bytes(img), name="libpacked_emu.so")
+        engines_to_test = ["pure-arm64"]
+        if is_unicorn_available():
+            engines_to_test.append("unicorn")
+
+        for eng in engines_to_test:
+            res = emulate_jni_onload(elf, engine=eng)
+            self.assertEqual(res.engine, eng)
+            self.assertEqual(len(res.registrations), 1)
+            reg = res.registrations[0]
+            self.assertEqual(reg.class_name, "com.packed.Vault")
+            self.assertEqual(reg.method_name, "unlockSecret")
+            self.assertEqual(reg.jni_signature, "(Ljava/lang/String;)[B")
+            self.assertEqual(reg.fn_offset, 0x1800)
+
+            dec_vals = {s.value for s in res.decrypted_strings}
+            self.assertIn("https://emu-c2.example/v4/gate", dec_vals)
+            self.assertIn("com/packed/Vault", dec_vals)
+            self.assertEqual([c["api"] for c in res.jni_calls], ["GetEnv", "FindClass", "RegisterNatives"])
+            self.assertEqual([sc["syscall_name"] for sc in res.syscalls], ["ptrace"])
+
+    def test_mcp_streamable_http_transport_and_prompts(self) -> None:
+        import threading
+        import urllib.request
+        from jnisleuth.mcp_server import create_mcp_http_server
+
+        server = create_mcp_http_server(host="127.0.0.1", port=0)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = server.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+
+            # 1. GET /health
+            with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+                health = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(health["status"], "ok")
+                self.assertEqual(health["transport"], "streamable-http")
+                self.assertEqual(health["tool_count"], 9)
+
+            # 2. GET /mcp (SSE endpoint announcement)
+            with urllib.request.urlopen(f"{base}/mcp", timeout=5) as r:
+                self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
+                sse = r.read().decode("utf-8")
+                self.assertIn("event: endpoint", sse)
+
+            # 3. POST /mcp JSON-RPC (initialize, notification 202, prompts/list, prompts/get, tools/call)
+            def post_rpc(payload: dict[str, object]) -> tuple[int, dict[str, object] | None]:
+                req = urllib.request.Request(
+                    f"{base}/mcp",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    raw = resp.read()
+                    return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
+
+            st, init_res = post_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertEqual(st, 200)
+            assert init_res is not None
+            self.assertIn("prompts", init_res["result"]["capabilities"])
+
+            st_n, notif_res = post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+            self.assertEqual(st_n, 202)
+            self.assertIsNone(notif_res)
+
+            _, pl_res = post_rpc({"jsonrpc": "2.0", "id": 2, "method": "prompts/list", "params": {}})
+            assert pl_res is not None
+            prompt_names = {p["name"] for p in pl_res["result"]["prompts"]}
+            self.assertEqual(
+                prompt_names,
+                {"triage_apk_jni", "deobfuscate_jni_onload", "audit_native_reflection_and_syscalls"},
+            )
+
+            _, pg_res = post_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "prompts/get",
+                    "params": {"name": "triage_apk_jni", "arguments": {"apk_path": "target.apk"}},
+                }
+            )
+            assert pg_res is not None
+            self.assertIn("emulate_jni_onload", pg_res["result"]["messages"][0]["content"]["text"])
+
+            _, call_res = post_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "resolve_apk_jni_map", "arguments": {"apk_path": str(self.apk_path)}},
+                }
+            )
+            assert call_res is not None
+            self.assertFalse(call_res["result"]["isError"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

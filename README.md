@@ -157,7 +157,10 @@ jbyteArray Java_com_dropper_Core_decryptPayload(
 | `sync_ida_jni_types(trace_json)` | Applies `JNIEnv*`, `JavaVM*`, `JNINativeMethod` C headers, recovered function prototypes, and OLLVM `fl_JN` code cross-references into IDA Pro 9.0 (`idalib` / `idapyswitch` / `idat64`). |
 | `resolve_ollvm_indirect_branches(so_name, fn_offset)` | Resolves OLLVM `CSEL` + `BR X8` state-machine dispatchers and `.rodata` jump tables in `JNI_OnLoad`, and optionally patches the ELF binary with direct `B.<cond>` / `B` instructions. |
 | `extract_jni_onload_strings(so_name)` | Dumps stack-constructed and XOR-decrypted strings inside `.init_array` and `JNI_OnLoad` (tagged as untrusted binary data for prompt-injection safety). |
+| `emulate_jni_onload(so_name, entry_offset, engine)` | Micro-emulates ARM64 `.init_array` & `JNI_OnLoad` (via **Unicorn** or the built-in zero-dep **pure-ARM64** engine) under a synthetic `JavaVM*`/`JNIEnv*` ABI to harvest runtime-built `RegisterNatives` bindings & decrypted strings with zero Android device needed. |
 | `generate_html_report(apk_path, output_html_path)` | Generates a zero-CDN, offline-capable interactive **JNISleuth Studio** HTML report for any APK, Split-APK (`.apks`/`.xapk`), or `.so`. |
+
+> **Streamable HTTP MCP + Prompts:** Start a remote/container-friendly MCP endpoint over HTTP/SSE with `python3 -m jnisleuth mcp --transport http --port 8766` (exposes `POST /mcp`, `GET /mcp`, `GET /health`, MCP Resources, and 3 built-in RE prompt templates via `prompts/list`).
 
 ---
 
@@ -231,6 +234,13 @@ uv run jnisleuth ui --apk examples/obfuscated_jni_sample.apk --port 8765 --open
 
 # Auto-discover, resolve & patch OLLVM CSEL + BR X8 indirect branches in JNI_OnLoad:
 PYTHONPATH=src python3 -m jnisleuth deobfuscate --so examples/libcore-crypto.so --offset auto --patch-out examples/libcore-crypto.deobf.so
+
+# Micro-emulate ARM64 .init_array + JNI_OnLoad (Unicorn or built-in zero-dep pure-ARM64):
+PYTHONPATH=src python3 -m jnisleuth emulate --so examples/libcore-crypto.so --engine auto
+
+# Or run the turnkey Docker container (bundles Python 3.12 + Unicorn + Jadx CLI + Studio UI + HTTP MCP):
+docker compose up --build
+# Studio UI -> http://127.0.0.1:8765  |  MCP Streamable HTTP -> http://127.0.0.1:8766/mcp
 ```
 
 ### Connect to Any LLM / IDE Agent (`mcp.json` / `settings.json`)
@@ -270,7 +280,8 @@ uv run jnisleuth llm-tools --format gemini > gemini_tools.json
 - [x] Automated OLLVM indirect-branch (`BR X8`) resolver & ELF patcher for `JNI_OnLoad` state machines
 - [x] Modern NDK `SHT_RELR` / `DT_RELR` & `PT_DYNAMIC` sectionless ELF decoding + Split-APK (`.apks`/`.xapk`) support + inline `SVC #0` syscall detection
 - [x] Zero-dependency interactive **JNISleuth Studio** (`--html-report` & local `jnisleuth ui` web workbench)
-- [ ] Optional Unicorn `.init_array` / `JNI_OnLoad` micro-emulation for runtime-decrypted `RegisterNatives` tables
+- [x] Dual-engine ARM64 `.init_array` / `JNI_OnLoad` micro-emulator (**Unicorn** + built-in zero-dep **pure-ARM64** fallback) for runtime-decrypted `RegisterNatives` tables & strings
+- [x] MCP **Streamable HTTP / SSE** transport, MCP Resources & RE Prompts, turnkey **Docker** image, and automated **PyPI** OIDC release workflow
 - [ ] Binary Ninja HLIL / headless sync backend
 - [ ] ARM64 opaque-predicate & MBA expression simplifier for heavily protected packers
 - [ ] Automated multi-stage native unpacker diffing (`before` vs. `in-memory dumped .so`)

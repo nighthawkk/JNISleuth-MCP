@@ -1,0 +1,11 @@
+.git
+.github
+__pycache__
+*.pyc
+*.pyo
+.venv
+dist
+build
+*.egg-info
+docs/assets/*.gif
+docs/assets/*.png

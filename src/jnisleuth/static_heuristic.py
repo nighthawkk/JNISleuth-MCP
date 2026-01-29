@@ -585,8 +585,10 @@ def analyze_apk_bundle(
     arch: str = "arm64-v8a",
     dynamic_trace_path: str | Path | None = None,
     include_embedded_dobby_trace: bool = True,
+    enable_emulation: bool = False,
+    emulation_engine: str = "auto",
 ) -> dict[str, Any]:
-    """Performs full Stage 1 static + dynamic JNI bridge recovery on an APK or Split-APK bundle (`.apks` / `.xapk`)."""
+    """Performs full Stage 1 static + optional emulated + dynamic JNI bridge recovery on an APK or Split-APK bundle."""
     target = Path(apk_path)
     dex_methods, dex_count = parse_dex_Or_apk(target)
 
@@ -620,8 +622,31 @@ def analyze_apk_bundle(
     )
 
     static_only_bindings = correlate_jni_bindings(dex_methods, elf_binaries, dynamic_trace=None)
+
+    emulation_reports: list[dict[str, Any]] = []
+    emulated_trace: list[dict[str, Any]] = []
+    emulated_strings: list[dict[str, Any]] = []
+    if enable_emulation:
+        from .emulator import emulate_jni_onload
+
+        for elf in elf_binaries:
+            if elf.arch_abi == "arm64-v8a":
+                emu_res = emulate_jni_onload(elf, engine=emulation_engine, max_instructions=25000)
+                emu_dict = emu_res.to_dict()
+                emulation_reports.append(emu_dict)
+                emulated_trace.extend(emu_dict.get("registrations", []))
+                emulated_strings.extend(emu_dict.get("decrypted_strings", []))
+
+    combined_trace = list(emulated_trace) + list(external_trace)
     all_bindings = correlate_jni_bindings(
-        dex_methods, elf_binaries, dynamic_trace=external_trace
+        dex_methods, elf_binaries, dynamic_trace=combined_trace
+    )
+
+    emulated_resolved_count = sum(
+        1 for b in all_bindings if b.resolution_mode.startswith("Emulated")
+    )
+    dynamic_resolved_count = (
+        len(all_bindings) - len(static_only_bindings) - emulated_resolved_count
     )
 
     resolved_keys = {(b.class_name, b.method_name, b.jni_signature) for b in all_bindings}
@@ -651,9 +676,12 @@ def analyze_apk_bundle(
         },
         "exported_jni_symbol_count": exported_count,
         "static_resolved_count": len(static_only_bindings),
-        "dynamic_resolved_count": len(all_bindings) - len(static_only_bindings),
+        "emulated_resolved_count": emulated_resolved_count,
+        "dynamic_resolved_count": max(0, dynamic_resolved_count),
         "unresolved_static_count": len(dex_methods) - len(static_only_bindings),
         "unresolved_methods": unresolved_methods,
+        "emulation_reports": emulation_reports,
+        "emulated_strings": emulated_strings,
         "table_offsets": table_offsets,
         "bindings": all_bindings,
     }

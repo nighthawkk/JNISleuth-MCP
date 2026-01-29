@@ -2,6 +2,14 @@
 
 from .dex_parser import DexParser, parse_dex_Or_apk, parse_dex_or_apk
 from .elf_scanner import ElfBinary
+from .emulator import (
+    EmulatedRegistration,
+    EmulatedString,
+    EmulationResult,
+    PureArm64Emulator,
+    emulate_jni_onload,
+    is_unicorn_available,
+)
 from .ida_bridge import (
     detect_ida9_environment,
     generate_ida_jni_c_header,
@@ -43,7 +51,7 @@ from .vtable_analyzer import (
     trace_jni_upcalls,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -51,11 +59,15 @@ __all__ = [
     "DexNativeMethod",
     "DexParser",
     "ElfBinary",
+    "EmulatedRegistration",
+    "EmulatedString",
+    "EmulationResult",
     "ExtractedNativeString",
     "JNITripletCandidate",
     "JNIUpcallSite",
     "NativeSyscallSite",
     "OLLVMStateTransition",
+    "PureArm64Emulator",
     "ResolvedIndirectBranch",
     "ResolvedJNIBinding",
     "analyze_apk_bundle",
@@ -65,9 +77,11 @@ __all__ = [
     "create_ui_server",
     "detect_ida9_environment",
     "discover_ollvm_candidate_offsets",
+    "emulate_jni_onload",
     "extract_jni_onload_strings",
     "generate_html_report",
     "generate_ida_jni_c_header",
+    "is_unicorn_available",
     "jni_type_to_c_type",
     "jni_type_to_java_type",
     "lookup_jni_vtable_offset",

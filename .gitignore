@@ -8,3 +8,6 @@ build/
 .pytest_cache/
 *.gpr
 *.rep/
+
+.vscode/
+.DS_Store

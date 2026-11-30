@@ -3,17 +3,22 @@
 # 🕵️‍♂️ JNISleuth-MCP
 
 **Bridge the Java-to-Native Chasm in Android Reverse Engineering.**  
-*Automated `RegisterNatives` Recovery, Stripped ARM64 `.so` Type Reconstruction, and a Unified Jadx + Ghidra or IDA MCP Server for AI-Assisted Malware Analysis.*
+*Automated `RegisterNatives` Recovery, Stripped ARM64 `.so` Type Reconstruction, OLLVM `BR X8` Deobfuscation, and a Unified Jadx + Ghidra / IDA Pro 9.0 MCP Server for AI-Assisted Malware Analysis.*
 
+[![CI](https://github.com/nighthawkk/JNISleuth-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/nighthawkk/JNISleuth-MCP/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-Android%20ARM64%20%7C%20ARMv7%20%7C%20x86__64-3DDC84?logo=android&logoColor=white)](#)
-[![Ghidra](https://img.shields.io/badge/Ghidra-11.x%2B-red)](#)
+[![Backends](https://img.shields.io/badge/Backends-Ghidra%2011%2B%20%7C%20IDA%20Pro%209.0-red)](#)
 [![MCP](https://img.shields.io/badge/MCP-FastMCP%20Compatible-blueviolet)](#)
 [![Native Engine](https://img.shields.io/badge/Dynamic%20Tracer-Dobby%20%7C%20Frida-orange)](#)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](#)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 
-[**Quickstart**](#-2-minute-quickstart) • [**How It Works**](#-architecture--how-it-works) • [**MCP Tools**](#-mcp-tools-for-ai-agents) • [**Stealth Dobby Agent**](#-stealth-dobby-agent-anti-rasp--packer-mode) • [**Roadmap**](#-roadmap)
+[**Quickstart**](#-2-minute-quickstart) • [**How It Works**](#-architecture--how-it-works) • [**MCP Tools**](#-universal-llm--mcp-support-works-with-any-model) • [**Stealth Dobby Agent**](#-stealth-dobby-agent-anti-rasp--packer-mode) • [**Roadmap**](#-roadmap)
 
 </div>
+
+<p align="center">
+  <img src="./docs/assets/jnisleuth_demo.gif" alt="JNISleuth-MCP Walkthrough: RegisterNatives Recovery, OLLVM BR X8 Patching, Ghidra/IDA Sync, and MCP Slice" width="100%" />
+</p>
 
 ---
 
@@ -26,14 +31,15 @@ When reversing across the JNI boundary, analysts hit three walls:
 2. **Blind Decompilation:** Opening a stripped `.so` in Ghidra or IDA shows thousands of unnamed `sub_XXXX` functions where `JNIEnv*` vtable calls look like raw pointer arithmetic (`(**(code **)(*param_1 + 0x538))(param_1, param_2)`).
 3. **Disconnected AI Context:** Existing Ghidra MCP and Jadx MCP servers live in silos—an LLM cannot trace data flow from an Android `BroadcastReceiver` in Java straight into an ARM64 encryption routine in `libnative-lib.so`.
 
-**`JNISleuth-MCP` eliminates the context switch.** It automatically recovers static and dynamic `RegisterNatives` bindings, re-types stripped ARM64 functions in Ghidra, and exposes a single unified **Model Context Protocol (MCP)** server connecting DEX bytecode to native assembly.
+**`JNISleuth-MCP` eliminates the context switch.** It automatically recovers static and dynamic `RegisterNatives` bindings, patches OLLVM `BR X8` dispatchers, re-types stripped ARM64 functions in Ghidra & IDA Pro 9.0, and exposes a single unified **Model Context Protocol (MCP)** server connecting DEX bytecode to native assembly.
 
 | Capability | Standard Jadx / Ghidra MCPs | `JNISleuth-MCP` |
 | :--- | :---: | :---: |
 | Resolve standard `Java_*` exports | ✅ | ✅ |
 | Recover stripped `RegisterNatives` struct arrays statically (`.rodata` / `.data.rel.ro` + `JNI_OnLoad` CFG) | ❌ | ✅ |
+| Resolve & patch OLLVM `CSEL` + `BR X8` indirect branches in `JNI_OnLoad` | ❌ | ✅ |
 | Stealth on-device `RegisterNatives` harvesting via **Dobby** (bypasses anti-Frida checks) | ❌ | ✅ |
-| Auto-apply `JNIEnv*` vtable types & reconstruct `Call*Method` / `GetStringUTFChars` in Ghidra | ❌ | ✅ |
+| Auto-apply `JNIEnv*` vtable types & reconstruct `Call*Method` / `GetStringUTFChars` in Ghidra & IDA Pro 9.0 | ❌ | ✅ |
 | Single-call cross-boundary dataflow (`Java Caller` ➔ `JNI Bridge` ➔ `Decompiled ARM64 C++`) | ❌ | ✅ |
 
 ---
@@ -52,13 +58,13 @@ flowchart LR
         DobbyAgent["Stealth Native Agent\n(C++ / NDK / Dobby Inline Hook)"]
     end
 
-    subgraph GhidraEngine["⚙️ Stage 2: Ghidra Headless Reconstructor"]
+    subgraph GhidraEngine["⚙️ Stage 2: Ghidra & IDA 9.0 Reconstructor"]
         Renamer["Function Renamer & Signature Applier"]
         VTable["JNIEnv* VTable & Struct Propagator"]
     end
 
     subgraph MCPServer["🤖 Stage 3: Unified FastMCP Server"]
-        CrossGraph["Cross-Boundary Callgraph\n(Jadx Java + Ghidra C/ARM64)"]
+        CrossGraph["Cross-Boundary Callgraph\n(Jadx Java + Ghidra/IDA C/ARM64)"]
         CallbackTrace["Upcall Tracer\n(Native -> Java Reflection)"]
     end
 
@@ -76,16 +82,21 @@ flowchart LR
 
 ## 🎬 See It In Action
 
+<p align="center">
+  <img src="./docs/assets/jnisleuth_readme_demo.png" alt="JNISleuth-MCP CLI Recovery, OLLVM BR X8 Patch, and Before vs After Ghidra/IDA Pro 9.0 Decompilation" width="100%" />
+</p>
+
 ### 1. CLI Static + Dynamic `RegisterNatives` Recovery
 Run `jnisleuth scan` against an APK with stripped native libraries:
 
 ```text
-$ jnisleuth scan --apk samples/banker_dropper.apk --arch arm64-v8a
+$ jnisleuth scan --apk samples/banker_dropper.apk --trace examples/register_natives_trace.json
 
 [*] Parsing 3 DEX files... Found 14 declared `native` methods across 4 classes.
 [*] Inspecting lib/arm64-v8a/libcore-crypto.so (Stripped ELF, 0 exported Java_* symbols)
 [*] Running static JNINativeMethod triplet scanner on .rodata / .data.rel.ro...
     [+] Resolved 11/14 methods via static struct table @ 0x0004d210
+    [+] Resolved 2 OLLVM indirect branches (BR X8) in JNI_OnLoad
 [!] 3 methods unresolved (constructed dynamically on stack in JNI_OnLoad).
 [*] Launching headless Dobby collector on device (emulator-5554)...
 
@@ -97,10 +108,10 @@ $ jnisleuth scan --apk samples/banker_dropper.apk --arch arm64-v8a
 │ com.dropper.Core#signC2Beacon            │ (Ljava/lang/String.. │ libcore.so+0x003f10 │ Dynamic (Dobby)  │
 │ com.dropper.net.SocketBridge#connectRaw  │ (Ljava/lang/String.. │ libcore.so+0x004890 │ Dynamic (Dobby)  │
 └──────────────────────────────────────────┴──────────────────────┴─────────────────────┴──────────────────┘
-[+] Synced 14 function signatures and JNIEnv* types to Ghidra project: banker_dropper.gpr
+[+] Synced 14 function signatures and JNIEnv* types to Ghidra (banker_dropper.gpr) & IDA Pro 9.0 (banker_dropper.i64)
 ```
 
-### 2. Before vs. After in Ghidra
+### 2. Before vs. After in Ghidra / IDA Pro 9.0
 
 **Before `JNISleuth-MCP` (`FUN_000123c8`):**
 ```c
@@ -169,7 +180,7 @@ Many wild Android malware families and commercial protectors immediately crash o
 
 ### Installation
 ```bash
-git clone https://github.com/<your-username>/JNISleuth-MCP.git
+git clone https://github.com/nighthawkk/JNISleuth-MCP.git
 cd JNISleuth-MCP
 uv sync
 
@@ -214,6 +225,9 @@ uv run jnisleuth llm-tools --format gemini > gemini_tools.json
 - [x] On-device Dobby mid-function `RegisterNatives` + `DexFile::OpenCommon` unpacker module
 - [x] IDA Pro 9.0 (`idapyswitch` / `idalib` / headless `idat64`) backend support alongside Ghidra
 - [x] Automated OLLVM indirect-branch (`BR X8`) resolver & ELF patcher for `JNI_OnLoad` state machines
+- [ ] Binary Ninja HLIL / headless sync backend
+- [ ] ARM64 opaque-predicate & MBA expression simplifier for heavily protected packers
+- [ ] Automated multi-stage native unpacker diffing (`before` vs. `in-memory dumped .so`)
 
 ---
 

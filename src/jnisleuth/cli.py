@@ -11,11 +11,13 @@ from typing import Sequence
 from .ghidra_bridge import sync_ghidra_jni_types
 from .ida_bridge import sync_ida_jni_types
 from .mcp_server import (
+    emulate_jni_onload,
     export_llm_tool_schemas,
     extract_jni_onload_strings,
     get_cross_boundary_slice,
     mcp,
     resolve_ollvm_indirect_branches,
+    run_mcp_http_server,
     trace_jni_upcalls,
 )
 from .models import ResolvedJNIBinding
@@ -83,6 +85,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
         apk_path=args.apk,
         arch=args.arch,
         dynamic_trace_path=args.trace,
+        enable_emulation=bool(getattr(args, "emulate", False)),
+        emulation_engine=getattr(args, "engine", "auto"),
     )
     dex_methods = report["dex_methods"]
     bindings: list[ResolvedJNIBinding] = report["bindings"]
@@ -236,6 +240,18 @@ def cmd_deobfuscate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_emulate(args: argparse.Namespace) -> int:
+    res = emulate_jni_onload(
+        so_name=args.so,
+        entry_offset=args.offset,
+        engine=args.engine,
+        max_instructions=args.max_insns,
+        apk_path=args.apk or "",
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_ida_sync(args: argparse.Namespace) -> int:
     res = sync_ida_jni_types(
         trace_json=args.trace,
@@ -257,6 +273,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--apk", required=True, help="Path to target .apk, .apks, .xapk, or .dex file")
     p_scan.add_argument("--arch", default="arm64-v8a", help="Target ABI (default: arm64-v8a)")
     p_scan.add_argument("--trace", default=None, help="Optional Dobby register_natives.json path")
+    p_scan.add_argument(
+        "--emulate",
+        action="store_true",
+        help="Run ARM64 .init_array / JNI_OnLoad micro-emulation to recover runtime-constructed bindings & strings",
+    )
+    p_scan.add_argument(
+        "--engine",
+        choices=("auto", "unicorn", "pure-arm64"),
+        default="auto",
+        help="Emulation backend when --emulate is set (default: auto)",
+    )
     p_scan.add_argument(
         "--html-report",
         default="",
@@ -307,6 +334,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_deobf.add_argument("--apk", default="", help="Optional APK path")
     p_deobf.add_argument("--patch-out", default="", help="Optional output path for patched ELF .so")
 
+    p_emu = sub.add_parser(
+        "emulate",
+        help="Micro-emulate ARM64 .init_array and JNI_OnLoad (Unicorn or built-in pure-ARM64) to harvest RegisterNatives & decrypted strings",
+    )
+    p_emu.add_argument("--so", required=True, help="Path or name of ARM64 .so library")
+    p_emu.add_argument("--offset", default="auto", help="Entry offset or 'auto' (default: auto)")
+    p_emu.add_argument(
+        "--engine",
+        choices=("auto", "unicorn", "pure-arm64"),
+        default="auto",
+        help="Emulation engine (default: auto)",
+    )
+    p_emu.add_argument("--max-insns", type=int, default=50000, help="Instruction safety cap (default: 50000)")
+    p_emu.add_argument("--apk", default="", help="Optional APK path")
+
     p_ida = sub.add_parser(
         "ida-sync",
         help="Export JNIEnv* C header and function manifest for IDA Pro 9.0 (idapyswitch / idalib / idat64)",
@@ -327,7 +369,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("generate-samples", help="Generate synthetic APK, ELF .so, and Dobby trace samples")
-    sub.add_parser("mcp", help="Start the JNISleuth FastMCP stdio server")
+    p_mcp = sub.add_parser("mcp", help="Start the JNISleuth MCP server (stdio or Streamable HTTP)")
+    p_mcp.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help="Transport protocol (default: stdio)",
+    )
+    p_mcp.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
+    p_mcp.add_argument("--port", type=int, default=8766, help="HTTP port (default: 8766)")
 
     return parser
 
@@ -355,6 +405,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_strings(args)
     if args.command == "deobfuscate":
         return cmd_deobfuscate(args)
+    if args.command == "emulate":
+        return cmd_emulate(args)
     if args.command == "ida-sync":
         return cmd_ida_sync(args)
     if args.command == "llm-tools":
@@ -365,6 +417,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(paths, indent=2))
         return 0
     if args.command == "mcp":
+        if getattr(args, "transport", "stdio") == "http":
+            return run_mcp_http_server(host=args.host, port=args.port)
         mcp.run()
         return 0
     return 1

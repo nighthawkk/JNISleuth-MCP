@@ -132,13 +132,15 @@ def build_full_studio_payload(
     arch: str = "arm64-v8a",
     dynamic_trace_path: str | Path | None = None,
     use_jadx: bool = True,
+    enable_emulation: bool = True,
 ) -> dict[str, Any]:
-    """Runs complete static/dynamic JNI analysis on an APK, Split-APK, or standalone `.so` for Studio/HTML reporting."""
+    """Runs complete static/emulated/dynamic JNI analysis on an APK, Split-APK, or standalone `.so` for Studio/HTML reporting."""
     target = Path(apk_or_so_path)
     if not target.exists():
         raise FileNotFoundError(f"Target file not found: {target}")
 
     is_standalone_so = target.read_bytes()[:4] == b"\x7fELF"
+    emulated_strings: list[dict[str, Any]] = []
     if is_standalone_so:
         elf = ElfBinary.from_file(target)
         elfs = [elf]
@@ -148,14 +150,21 @@ def build_full_studio_payload(
         unresolved_methods: list[Any] = []
         table_offsets: list[int] = []
         static_resolved_count = 0
+        emulated_resolved_count = 0
         dynamic_resolved_count = 0
         exported_count = len(elf.get_exported_jni_symbols())
         reloc_formats = {elf.name: list(elf.relocation_formats)}
+        if enable_emulation and elf.arch_abi == "arm64-v8a":
+            from .emulator import emulate_jni_onload
+
+            emu = emulate_jni_onload(elf, max_instructions=25000).to_dict()
+            emulated_strings.extend(emu.get("decrypted_strings", []))
     else:
         bundle = analyze_apk_bundle(
             apk_path=target,
             arch=arch,
             dynamic_trace_path=dynamic_trace_path,
+            enable_emulation=enable_emulation,
         )
         elfs = bundle["elf_binaries"]
         dex_count = bundle["dex_count"]
@@ -164,9 +173,11 @@ def build_full_studio_payload(
         unresolved_methods = bundle.get("unresolved_methods", [])
         table_offsets = bundle["table_offsets"]
         static_resolved_count = bundle["static_resolved_count"]
+        emulated_resolved_count = bundle.get("emulated_resolved_count", 0)
         dynamic_resolved_count = bundle["dynamic_resolved_count"]
         exported_count = bundle["exported_jni_symbol_count"]
         reloc_formats = bundle.get("elf_relocation_formats", {})
+        emulated_strings.extend(bundle.get("emulated_strings", []))
 
     elf_by_name = {e.name: e for e in elfs}
     dex_by_key = {(dm.class_name, dm.method_name, dm.jni_signature): dm for dm in dex_methods}
@@ -236,6 +247,15 @@ def build_full_studio_payload(
                 sd["tag"] = _classify_string_tag(s.value)
                 all_strings.append(sd)
 
+    for es in emulated_strings:
+        val = es.get("value", "")
+        key = ("emulated", val)
+        if val and key not in seen_strings:
+            seen_strings.add(key)
+            sd = dict(es)
+            sd["tag"] = _classify_string_tag(val)
+            all_strings.append(sd)
+
     tag_priority = {"IOC": 0, "JNI": 1, "STRING": 2}
     all_strings.sort(key=lambda item: (tag_priority.get(item.get("tag", "STRING"), 9), item.get("offset", "")))
 
@@ -250,7 +270,7 @@ def build_full_studio_payload(
     )
 
     payload: dict[str, Any] = {
-        "version": "0.3.0",
+        "version": "0.4.0",
         "apk_path": str(target),
         "target_name": target.name,
         "arch": elfs[0].arch_abi if elfs else arch,
@@ -258,6 +278,7 @@ def build_full_studio_payload(
         "declared_native_count": len(dex_methods),
         "exported_jni_symbol_count": exported_count,
         "static_resolved_count": static_resolved_count,
+        "emulated_resolved_count": emulated_resolved_count,
         "dynamic_resolved_count": dynamic_resolved_count,
         "unresolved_count": len(unresolved_methods),
         "table_offsets": [f"0x{off:06x}" for off in table_offsets],
@@ -529,6 +550,7 @@ def render_studio_html(
                 <option value="all">All</option>
                 <option value="Export">Export</option>
                 <option value="Static">Static</option>
+                <option value="Emulated">Emulated</option>
                 <option value="Dynamic">Dynamic</option>
               </select>
             </div>

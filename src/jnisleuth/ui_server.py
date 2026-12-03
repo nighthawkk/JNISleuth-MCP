@@ -18,6 +18,7 @@ import webbrowser
 import zipfile
 
 from .elf_scanner import ElfBinary
+from .emulator import is_unicorn_available
 from .ida_bridge import detect_ida9_environment
 from .ollvm_resolver import patch_ollvm_indirect_branches
 from .report_html import build_full_studio_payload, render_studio_html
@@ -107,7 +108,8 @@ def detect_environment_capabilities() -> dict[str, Any]:
         else None
     )
     return {
-        "version": "0.3.0",
+        "version": "0.4.0",
+        "emulation_engine": "unicorn" if is_unicorn_available() else "pure-arm64",
         "jadx": os.environ.get("JADX_BIN") or shutil.which("jadx"),
         "ghidra_headless": ghidra_headless,
         "ida": detect_ida9_environment(),

@@ -88,6 +88,15 @@ Follow this deterministic workflow instead of manually grepping strings or guess
      ```
    - Generates a zero-CDN, offline-capable interactive HTML workbench (Cross-Boundary Bridge, SVG Call Graph, OLLVM & String Lab, and IDA/Ghidra/YARA exports) or runs the local browser studio with live APK/trace upload and `.deobf.so` patch downloads.
 
+8. **Bindings or strings are decrypted/built dynamically at runtime inside `.init_array` or `JNI_OnLoad` (and you don't have a rooted Android device):**
+   - **MCP Tool:** `emulate_jni_onload(so_name="<lib.so>", entry_offset="auto", engine="auto")`
+   - **CLI Equivalent:**
+     ```bash
+     jnisleuth emulate --so <lib.so> --engine auto
+     jnisleuth scan --apk <path.apk> --emulate
+     ```
+   - Micro-emulates ARM64 `.init_array` constructors and `JNI_OnLoad(JavaVM*, void*)` using Unicorn (if installed) or the built-in zero-dependency pure-ARM64 engine under a synthetic `JavaVM*`/`JNIEnv*` ABI to intercept `FindClass` + `RegisterNatives`, log inline `SVC #0` syscalls, and diff writable `.data` memory for runtime-decrypted strings.
+
 ---
 
 ## 2. Common Gotchas & Anti-Patterns to Avoid

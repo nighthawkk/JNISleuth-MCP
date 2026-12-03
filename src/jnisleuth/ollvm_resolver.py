@@ -106,12 +106,114 @@ def _sign_extend(val: int, bits: int) -> int:
     return (val & (sign_bit - 1)) - (val & sign_bit)
 
 
+def discover_ollvm_candidate_offsets(elf: ElfBinary) -> list[int]:
+    """Discovers likely OLLVM / flattened dispatcher function offsets in an ARM64 ELF binary.
+
+    Search priority:
+      1. Exported `JNI_OnLoad` symbol (from `.dynsym` or `PT_DYNAMIC`).
+      2. `.init_array` / `DT_INIT_ARRAY` constructor targets.
+      3. Executable `.text` / `PT_LOAD` clusters containing ARM64 `BR Xn` indirect branches.
+    """
+    if elf.arch_abi != "arm64-v8a":
+        return []
+
+    candidates: list[int] = []
+    seen_ranges: list[tuple[int, int]] = []
+
+    def _add_candidate(off: int | None) -> None:
+        if off is None or off < 0 or off + 4 > len(elf.data):
+            return
+        for start, end in seen_ranges:
+            if start <= off < end:
+                return
+        candidates.append(off)
+        seen_ranges.append((max(0, off - 0x40), off + 0x800))
+
+    # 1. JNI_OnLoad symbol
+    onload_off = elf.find_jni_onload_offset()
+    if onload_off is not None:
+        _add_candidate(onload_off)
+
+    # 2. .init_array constructors
+    for init_va in elf.init_array_addrs:
+        if elf.is_executable_va(init_va):
+            _add_candidate(elf.va_to_offset(init_va))
+
+    # 3. Scan executable regions for ARM64 BR Xn (0xD61F0000 | (rn << 5))
+    exec_regions: list[tuple[int, int]] = []
+    text_sec = elf.get_section_by_name(".text")
+    if text_sec and text_sec.sh_size >= 4:
+        exec_regions.append((text_sec.sh_offset, min(len(elf.data), text_sec.sh_offset + text_sec.sh_size)))
+    else:
+        from .elf_scanner import PF_X, PT_LOAD
+
+        for seg in elf.segments:
+            if seg.p_type == PT_LOAD and (seg.p_flags & PF_X) and seg.p_filesz >= 4:
+                exec_regions.append((seg.p_offset, min(len(elf.data), seg.p_offset + seg.p_filesz)))
+
+    for reg_start, reg_end in exec_regions:
+        for off in range(reg_start, reg_end - 3, 4):
+            insn = struct.unpack_from("<I", elf.data, off)[0]
+            if (insn & 0xFFFFFC1F) == 0xD61F0000:
+                # Walk back up to 0x100 bytes to find start of the dispatcher block (or previous RET/zero padding)
+                fn_start = max(reg_start, off - 0x100)
+                cur = off - 4
+                while cur >= fn_start:
+                    prev_insn = struct.unpack_from("<I", elf.data, cur)[0]
+                    if prev_insn in (0xD65F03C0, 0x00000000):
+                        fn_start = cur + 4
+                        break
+                    cur -= 4
+                _add_candidate(fn_start)
+                if len(candidates) >= 16:
+                    return candidates
+
+    return candidates
+
+
 def resolve_ollvm_indirect_branches(
     elf: ElfBinary,
-    fn_offset: int = 0x005200,
+    fn_offset: int | None = None,
     max_scan_bytes: int = 0x0800,
 ) -> dict[str, Any]:
-    """Statically resolves OLLVM `CSEL` + `BR Xn` and jump-table indirect branches in `JNI_OnLoad`."""
+    """Statically resolves OLLVM `CSEL` + `BR Xn` and jump-table indirect branches in `JNI_OnLoad` or auto-discovered dispatchers."""
+    if fn_offset is None:
+        discovered = discover_ollvm_candidate_offsets(elf)
+        if not discovered:
+            return {
+                "so_name": elf.name,
+                "arch": elf.arch_abi,
+                "fn_offset": "auto",
+                "fn_va": "0x000000",
+                "indirect_branch_count": 0,
+                "state_count": 0,
+                "indirect_branches": [],
+                "state_transitions": [],
+                "scanned_offsets": [],
+            }
+        all_branches: list[dict[str, Any]] = []
+        all_states: list[dict[str, Any]] = []
+        seen_site_vas: set[str] = set()
+        primary_off = discovered[0]
+        for cand_off in discovered:
+            sub = resolve_ollvm_indirect_branches(elf, fn_offset=cand_off, max_scan_bytes=max_scan_bytes)
+            for br in sub["indirect_branches"]:
+                if br["site_va"] not in seen_site_vas:
+                    seen_site_vas.add(br["site_va"])
+                    all_branches.append(br)
+            all_states.extend(sub["state_transitions"])
+        return {
+            "so_name": elf.name,
+            "arch": elf.arch_abi,
+            "fn_offset": f"0x{primary_off:06x}",
+            "fn_va": f"0x{elf.offset_to_va(primary_off):06x}",
+            "indirect_branch_count": len(all_branches),
+            "state_count": len(all_states),
+            "indirect_branches": all_branches,
+            "state_transitions": all_states,
+            "scanned_offsets": [f"0x{o:06x}" for o in discovered],
+        }
+
     if elf.arch_abi != "arm64-v8a":
         return {
             "so_name": elf.name,
@@ -406,7 +508,7 @@ def resolve_ollvm_indirect_branches(
 
 def patch_ollvm_indirect_branches(
     elf: ElfBinary,
-    fn_offset: int = 0x005200,
+    fn_offset: int | None = None,
     output_so_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Patches resolved `CSEL` + `BR Xn` indirect branches in-place with direct `B.<cond>` / `B` instructions."""
@@ -460,7 +562,7 @@ def patch_ollvm_indirect_branches(
 
     return {
         "so_name": elf.name,
-        "fn_offset": f"0x{fn_offset:06x}",
+        "fn_offset": analysis["fn_offset"],
         "patched_branch_count": len(patched_sites),
         "patched_sites": patched_sites,
         "output_so_path": str(output_so_path) if output_so_path else None,

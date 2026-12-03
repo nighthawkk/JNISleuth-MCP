@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jnisleuth-mcp"
-version = "0.1.0"
+version = "0.3.0"
 description = "Automated RegisterNatives Recovery, Stripped ARM64 .so Type Reconstruction, and Unified Jadx + Ghidra MCP Server for Android Reverse Engineering."
 readme = "README.md"
 license = { text = "Apache-2.0" }

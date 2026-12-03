@@ -95,6 +95,45 @@ static void resolve_jclass_name(JNIEnv *env, jclass clazz, char *out_buf, size_t
     }
 }
 
+static void write_json_escaped(FILE *fp, const char *s) {
+    fputc('"', fp);
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+            switch (*p) {
+                case '"':
+                    fputs("\\\"", fp);
+                    break;
+                case '\\':
+                    fputs("\\\\", fp);
+                    break;
+                case '\b':
+                    fputs("\\b", fp);
+                    break;
+                case '\f':
+                    fputs("\\f", fp);
+                    break;
+                case '\n':
+                    fputs("\\n", fp);
+                    break;
+                case '\r':
+                    fputs("\\r", fp);
+                    break;
+                case '\t':
+                    fputs("\\t", fp);
+                    break;
+                default:
+                    if (*p < 0x20) {
+                        fprintf(fp, "\\u%04x", (unsigned int)*p);
+                    } else {
+                        fputc(*p, fp);
+                    }
+                    break;
+            }
+        }
+    }
+    fputc('"', fp);
+}
+
 static void record_registration_batch(
     const char *class_name,
     const JNINativeMethod *methods,
@@ -131,24 +170,24 @@ static void record_registration_batch(
         if (g_record_count > 0) {
             fprintf(fp, ",\n");
         }
+        fprintf(fp, "    {\n      \"class_name\": ");
+        write_json_escaped(fp, class_name ? class_name : "com.unknown.Native");
+        fprintf(fp, ",\n      \"method_name\": ");
+        write_json_escaped(fp, methods[i].name ? methods[i].name : "");
+        fprintf(fp, ",\n      \"jni_signature\": ");
+        write_json_escaped(fp, methods[i].signature ? methods[i].signature : "");
+        fprintf(fp, ",\n      \"so_name\": ");
+        write_json_escaped(fp, mod_info.so_name);
+        fprintf(fp, ",\n      \"so_path\": ");
+        write_json_escaped(fp, mod_info.so_path);
         fprintf(
             fp,
-            "    {\n"
-            "      \"class_name\": \"%s\",\n"
-            "      \"method_name\": \"%s\",\n"
-            "      \"jni_signature\": \"%s\",\n"
-            "      \"so_name\": \"%s\",\n"
-            "      \"so_path\": \"%s\",\n"
+            ",\n"
             "      \"base_address\": \"0x%lx\",\n"
             "      \"fn_ptr\": \"0x%lx\",\n"
             "      \"fn_offset\": \"0x%06lx\",\n"
             "      \"resolution_mode\": \"Dynamic (Dobby)\"\n"
             "    }",
-            class_name ? class_name : "com.unknown.Native",
-            methods[i].name ? methods[i].name : "",
-            methods[i].signature ? methods[i].signature : "",
-            mod_info.so_name,
-            mod_info.so_path,
             (unsigned long)mod_info.base_addr,
             (unsigned long)(uintptr_t)methods[i].fnPtr,
             (unsigned long)mod_info.fn_offset
@@ -222,6 +261,26 @@ static void dobby_mid_func_register_natives_cb(void *address, DobbyRegisterConte
     record_registration_batch(cls_name, methods, nMethods);
 }
 
+/*
+ * Dedicated safe instrumentation callback for art::ArtMethod::RegisterNative(const void*).
+ * Signature differs from JNIEnvExt::RegisterNatives: X0 = ArtMethod*, X1 = native fnPtr.
+ */
+static void dobby_art_method_register_native_cb(void *address, DobbyRegisterContext *ctx) {
+    (void)address;
+    if (!ctx) {
+        return;
+    }
+    const void *native_fn_ptr = (const void *)(uintptr_t)ctx->general_regs[1];
+    if (!native_fn_ptr) {
+        return;
+    }
+    JNINativeMethod synthetic_entry;
+    synthetic_entry.name = "art_register_native";
+    synthetic_entry.signature = "()V";
+    synthetic_entry.fnPtr = (void *)native_fn_ptr;
+    record_registration_batch("art.ArtMethod.RegisterNative", &synthetic_entry, 1);
+}
+
 int jnisleuth_install_hooks(JNIEnv *env, int mid_function_offset_bytes) {
     if (!env || !(*env)) {
         return -1;
@@ -235,28 +294,33 @@ int jnisleuth_install_hooks(JNIEnv *env, int mid_function_offset_bytes) {
 
     g_orig_RegisterNatives = (pfn_RegisterNatives_t)reg_natives_fn;
 
+    /*
+     * Mid-function instrumentation vs. prologue hook are mutually exclusive:
+     * when mid_function_offset_bytes > 0, leave the function prologue untouched
+     * so prologue-integrity anti-hook checks pass and calls are not double-logged.
+     */
     if (mid_function_offset_bytes > 0) {
         uint8_t *mid_target = (uint8_t *)reg_natives_fn + mid_function_offset_bytes;
         DobbyInstrument((void *)mid_target, dobby_mid_func_register_natives_cb);
+    } else {
+        void *orig_trampoline = NULL;
+        if (DobbyHook(
+                reg_natives_fn,
+                (void *)jnisleuth_hooked_RegisterNatives,
+                &orig_trampoline
+            ) == 0 &&
+            orig_trampoline != NULL) {
+            g_orig_RegisterNatives = (pfn_RegisterNatives_t)orig_trampoline;
+        }
     }
 
-    void *orig_trampoline = NULL;
-    if (DobbyHook(
-            reg_natives_fn,
-            (void *)jnisleuth_hooked_RegisterNatives,
-            &orig_trampoline
-        ) == 0 &&
-        orig_trampoline != NULL) {
-        g_orig_RegisterNatives = (pfn_RegisterNatives_t)orig_trampoline;
-    }
-
-    /* Also hook ArtMethod::RegisterNative in libart.so if resolvable via Dobby */
+    /* Optionally instrument ArtMethod::RegisterNative in libart.so with a safe dedicated callback */
     void *art_reg_sym = DobbySymbolResolver(
         "libart.so",
         "_ZN3art9ArtMethod14RegisterNativeEPKv"
     );
     if (art_reg_sym) {
-        DobbyInstrument(art_reg_sym, dobby_mid_func_register_natives_cb);
+        DobbyInstrument(art_reg_sym, dobby_art_method_register_native_cb);
     }
 
     return 0;

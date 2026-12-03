@@ -156,7 +156,30 @@ jbyteArray Java_com_dropper_Core_decryptPayload(
 | `sync_ghidra_jni_types(trace_json)` | Applies `JNIEnv*`, `JavaVM*`, `JNINativeMethod` structs, and recovered function signatures directly into an active or headless Ghidra project. |
 | `sync_ida_jni_types(trace_json)` | Applies `JNIEnv*`, `JavaVM*`, `JNINativeMethod` C headers, recovered function prototypes, and OLLVM `fl_JN` code cross-references into IDA Pro 9.0 (`idalib` / `idapyswitch` / `idat64`). |
 | `resolve_ollvm_indirect_branches(so_name, fn_offset)` | Resolves OLLVM `CSEL` + `BR X8` state-machine dispatchers and `.rodata` jump tables in `JNI_OnLoad`, and optionally patches the ELF binary with direct `B.<cond>` / `B` instructions. |
-| `extract_jni_onload_strings(so_name)` | Dumps stack-constructed and XOR-decrypted strings inside `.init_array` and `JNI_OnLoad`. |
+| `extract_jni_onload_strings(so_name)` | Dumps stack-constructed and XOR-decrypted strings inside `.init_array` and `JNI_OnLoad` (tagged as untrusted binary data for prompt-injection safety). |
+| `generate_html_report(apk_path, output_html_path)` | Generates a zero-CDN, offline-capable interactive **JNISleuth Studio** HTML report for any APK, Split-APK (`.apks`/`.xapk`), or `.so`. |
+
+---
+
+## 🖥️ JNISleuth Studio UI & Shareable HTML Reports
+
+Want visual exploration instead of raw JSON or terminal tables? `JNISleuth-MCP` ships a **zero-dependency, offline-capable interactive workbench** in two modes:
+
+1. **Zero-Server Standalone HTML Report (`--html-report`):**
+   ```bash
+   uv run jnisleuth scan --apk samples/banker_dropper.apk --html-report report.html
+   ```
+   Generates a single self-contained HTML file (no external CDN dependencies, safe for air-gapped analysis VMs) featuring:
+   - **Cross-Boundary Bridge:** Searchable native method rail, clickable `JNIEnv*` upcall pills that highlight C lines, synchronized Java caller + Before/After C toggle, and inline `SVC #0` syscall alerts.
+   - **Interactive SVG Call Graph:** Java Callers → DEX Native Declarations → Stripped ELF Offsets → Reflection Upcalls & Syscalls.
+   - **OLLVM & String Lab:** Patched vs. obfuscated indirect-branch preview and IOC/JNI string table.
+   - **Export Studio:** One-click copy for syntax-validated IDA Pro 9.0 `.h`, Ghidra 233-slot manifest, starter YARA rule, and MCP context JSON.
+
+2. **Local Interactive Studio Server (`jnisleuth ui`):**
+   ```bash
+   uv run jnisleuth ui --apk samples/banker_dropper.apk --port 8765 --open
+   ```
+   Opens a local browser studio (`http://127.0.0.1:8765`) with drag-and-drop `.apk`/`.apks`/`.so` + `register_natives.json` upload, live re-scanning, one-click `.deobf.so` OLLVM patch download, and HTML report export.
 
 ---
 
@@ -184,11 +207,14 @@ git clone https://github.com/nighthawkk/JNISleuth-MCP.git
 cd JNISleuth-MCP
 uv sync
 
-# 1. Scan the included obfuscated NDK crackme sample & sync with Ghidra / IDA Pro 9.0:
-uv run jnisleuth scan --apk examples/obfuscated_jni_sample.apk --ghidra-headless --ida-headless
+# 1. Scan an APK or Split-APK (.apks/.xapk), sync Ghidra/IDA, and export an interactive HTML report:
+uv run jnisleuth scan --apk examples/obfuscated_jni_sample.apk --html-report jnisleuth_report.html
 
-# 2. Resolve & patch OLLVM CSEL + BR X8 indirect branches in JNI_OnLoad:
-uv run jnisleuth deobfuscate --so examples/libcore-crypto.so --offset 0x5200 --patch-out examples/libcore-crypto.deobf.so
+# 2. Launch the local interactive JNISleuth Studio UI (zero extra dependencies):
+uv run jnisleuth ui --apk examples/obfuscated_jni_sample.apk --port 8765
+
+# 3. Auto-discover, resolve & patch OLLVM CSEL + BR X8 indirect branches in JNI_OnLoad:
+uv run jnisleuth deobfuscate --so examples/libcore-crypto.so --offset auto --patch-out examples/libcore-crypto.deobf.so
 ```
 
 ### Connect to Any LLM / IDE Agent (`mcp.json` / `settings.json`)
@@ -225,6 +251,9 @@ uv run jnisleuth llm-tools --format gemini > gemini_tools.json
 - [x] On-device Dobby mid-function `RegisterNatives` + `DexFile::OpenCommon` unpacker module
 - [x] IDA Pro 9.0 (`idapyswitch` / `idalib` / headless `idat64`) backend support alongside Ghidra
 - [x] Automated OLLVM indirect-branch (`BR X8`) resolver & ELF patcher for `JNI_OnLoad` state machines
+- [x] Modern NDK `SHT_RELR` / `DT_RELR` & `PT_DYNAMIC` sectionless ELF decoding + Split-APK (`.apks`/`.xapk`) support + inline `SVC #0` syscall detection
+- [x] Zero-dependency interactive **JNISleuth Studio** (`--html-report` & local `jnisleuth ui` web workbench)
+- [ ] Optional Unicorn `.init_array` / `JNI_OnLoad` micro-emulation for runtime-decrypted `RegisterNatives` tables
 - [ ] Binary Ninja HLIL / headless sync backend
 - [ ] ARM64 opaque-predicate & MBA expression simplifier for heavily protected packers
 - [ ] Automated multi-stage native unpacker diffing (`before` vs. `in-memory dumped .so`)

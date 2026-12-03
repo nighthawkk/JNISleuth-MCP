@@ -371,6 +371,26 @@ class ExtractedNativeString:
 
 
 @dataclass
+class NativeSyscallSite:
+    """Represents a direct inline ARM64 `SVC #0` syscall detected inside a native function."""
+
+    instruction_va: int
+    instruction_offset: int
+    syscall_number: int | None
+    syscall_name: str
+    disasm: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "instruction_va": f"0x{self.instruction_va:06x}",
+            "instruction_offset": f"0x{self.instruction_offset:06x}",
+            "syscall_number": self.syscall_number,
+            "syscall_name": self.syscall_name,
+            "disasm": self.disasm,
+        }
+
+
+@dataclass
 class CrossBoundarySlice:
     """Represents the full Java -> JNI -> Native C/ARM64 cross-boundary code slice."""
 
@@ -380,13 +400,19 @@ class CrossBoundarySlice:
     decompiled_c_before: str
     decompiled_c_after: str
     upcalls: list[JNIUpcallSite] = field(default_factory=list)
+    java_source_mode: str = "static-stub"
+    c_source_mode: str = "static-vtable-stub"
+    inline_syscalls: list[NativeSyscallSite] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "qualified_method": self.qualified_method,
             "binding": self.binding.to_dict(),
             "java_caller_source": self.java_caller_source,
+            "java_source_mode": self.java_source_mode,
             "decompiled_c_before": self.decompiled_c_before,
             "decompiled_c_after": self.decompiled_c_after,
+            "c_source_mode": self.c_source_mode,
             "upcalls": [u.to_dict() for u in self.upcalls],
+            "inline_syscalls": [s.to_dict() for s in self.inline_syscalls],
         }

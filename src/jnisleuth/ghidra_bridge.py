@@ -180,26 +180,37 @@ def sync_ghidra_jni_types(
     headless_bin = Path(ghidra_dir) / "support" / "analyzeHeadless" if ghidra_dir else None
     headless_executed = False
     headless_cmd: list[str] = []
+    decompiled_functions: dict[str, str] = {}
 
     if run_headless and headless_bin and headless_bin.exists() and binary_path:
         manifest_tmp = Path(output_manifest_path or "/tmp/jnisleuth_ghidra_sync.json")
         manifest_tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        decompiled_out = manifest_tmp.with_suffix(".decompiled.json")
         headless_cmd = [
             str(headless_bin),
             "/tmp",
             project_name.removesuffix(".gpr"),
             "-import",
             str(binary_path),
+            "-overwrite",
             "-scriptPath",
             str(script_dir),
             "-postScript",
             "ResolveJNIBridge.py",
             str(manifest_tmp),
+            "-postScript",
+            "ExportDecompiledJNI.py",
+            str(decompiled_out),
         ]
         try:
-            subprocess.run(headless_cmd, check=True, capture_output=True, text=True, timeout=120)
+            subprocess.run(headless_cmd, check=True, capture_output=True, text=True, timeout=180)
             headless_executed = True
-        except (subprocess.SubprocessError, OSError):
+            if decompiled_out.exists():
+                raw_dec = json.loads(decompiled_out.read_text(encoding="utf-8"))
+                for entry in raw_dec.get("functions", []):
+                    if entry.get("name") and entry.get("decompiled_c"):
+                        decompiled_functions[entry["name"]] = entry["decompiled_c"]
+        except (subprocess.SubprocessError, OSError, ValueError):
             headless_executed = False
 
     return {
@@ -210,5 +221,7 @@ def sync_ghidra_jni_types(
         "javavm_vtable_slots_applied": len(JAVAVM_INVOKE_INTERFACE_ENTRIES),
         "ghidra_script": str(resolve_script),
         "headless_executed": headless_executed,
+        "decompiled_function_count": len(decompiled_functions),
+        "decompiled_functions": decompiled_functions,
         "functions": functions,
     }

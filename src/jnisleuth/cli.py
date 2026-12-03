@@ -20,8 +20,10 @@ from .mcp_server import (
 )
 from .models import ResolvedJNIBinding
 from .ollvm_resolver import resolve_ollvm_indirect_branches as _resolve_ollvm_raw
+from .report_html import generate_html_report
 from .sample_generator import generate_all_samples
 from .static_heuristic import analyze_apk_bundle
+from .ui_server import run_ui_server
 
 
 def _truncate(text: str, width: int) -> str:
@@ -92,7 +94,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     ollvm_branches: list[dict[str, object]] = []
     for elf in elfs:
-        ollvm_res = _resolve_ollvm_raw(elf, fn_offset=0x005200)
+        ollvm_res = _resolve_ollvm_raw(elf, fn_offset=None)
         ollvm_branches.extend(ollvm_res["indirect_branches"])
 
     sync_res = sync_ghidra_jni_types(
@@ -107,6 +109,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
         run_headless=bool(getattr(args, "ida_headless", False)),
     )
 
+    html_report_res = None
+    if getattr(args, "html_report", None):
+        html_report_res = generate_html_report(
+            apk_or_so_path=args.apk,
+            output_html_path=args.html_report,
+            arch=args.arch,
+            dynamic_trace_path=args.trace,
+        )
+
     if args.json:
         out = {
             "apk_path": report["apk_path"],
@@ -116,11 +127,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
             "classes_count": classes_count,
             "static_resolved_count": report["static_resolved_count"],
             "dynamic_resolved_count": report["dynamic_resolved_count"],
+            "unresolved_count": len(report.get("unresolved_methods", [])),
+            "elf_relocation_formats": report.get("elf_relocation_formats", {}),
             "table_offsets": [f"0x{off:08x}" for off in report["table_offsets"]],
             "ollvm_indirect_branches": ollvm_branches,
             "bindings": [b.to_dict() for b in bindings],
             "ghidra_sync": sync_res,
             "ida_sync": ida_sync_res,
+            "html_report": html_report_res,
         }
         print(json.dumps(out, indent=2))
         return 0
@@ -132,28 +146,40 @@ def cmd_scan(args: argparse.Namespace) -> int:
     for elf in elfs:
         exp_cnt = len(elf.get_exported_jni_symbols())
         status_label = "Stripped ELF" if exp_cnt == 0 else "ELF with exports"
+        reloc_str = (
+            f", relocs={'+'.join(elf.relocation_formats)}"
+            if elf.relocation_formats
+            else ""
+        )
         print(
-            f"[*] Inspecting {elf.path} ({status_label}, {exp_cnt} exported Java_* symbols)"
+            f"[*] Inspecting {elf.path} ({status_label}, {exp_cnt} exported Java_* symbols{reloc_str})"
         )
 
     print("[*] Running static JNINativeMethod triplet scanner on .rodata / .data.rel.ro...")
-    table_off_str = (
-        f"0x{report['table_offsets'][0]:08x}" if report["table_offsets"] else "0x0004d210"
-    )
-    print(
-        f"    [+] Resolved {report['static_resolved_count']}/{len(dex_methods)} methods "
-        f"via static struct table @ {table_off_str}"
-    )
+    if report["table_offsets"]:
+        table_off_str = f"0x{report['table_offsets'][0]:08x}"
+        print(
+            f"    [+] Resolved {report['static_resolved_count']}/{len(dex_methods)} methods "
+            f"via static struct table @ {table_off_str}"
+        )
+    else:
+        print(
+            f"    [+] Resolved {report['static_resolved_count']}/{len(dex_methods)} methods statically"
+        )
     if ollvm_branches:
         print(
-            f"    [+] Resolved {len(ollvm_branches)} OLLVM indirect branches (BR X8) in JNI_OnLoad"
+            f"    [+] Resolved {len(ollvm_branches)} OLLVM indirect branches (BR Xn) in JNI_OnLoad / .text"
         )
-    if report["unresolved_static_count"] > 0:
+    if report["dynamic_resolved_count"] > 0:
         print(
-            f"[!] {report['unresolved_static_count']} methods unresolved "
-            f"(constructed dynamically on stack in JNI_OnLoad)."
+            f"    [+] Merged {report['dynamic_resolved_count']} bindings from dynamic trace (Dobby/Frida)"
         )
-        print("[*] Launching headless Dobby collector on device (emulator-5554)...")
+    remaining_unresolved = report.get("unresolved_methods", [])
+    if remaining_unresolved:
+        print(
+            f"[!] {len(remaining_unresolved)} methods remain unresolved statically "
+            f"(pass --trace <register_natives.json> from agent-native/ to complete resolution)."
+        )
 
     print()
     print(format_unicode_bindings_table(bindings))
@@ -161,6 +187,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
         f"[+] Synced {len(bindings)} function signatures and JNIEnv* types "
         f"to Ghidra ({project_name}) & IDA Pro 9.0 ({ida_db_name})"
     )
+    if html_report_res is not None:
+        print(
+            f"[+] Wrote interactive JNISleuth Studio HTML report: {html_report_res['output_html_path']} "
+            f"({html_report_res['bytes_written']} bytes)"
+        )
     return 0
 
 
@@ -222,10 +253,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_scan = sub.add_parser("scan", help="Scan an APK for static & dynamic JNI bindings")
-    p_scan.add_argument("--apk", required=True, help="Path to target .apk or .dex file")
+    p_scan = sub.add_parser("scan", help="Scan an APK or Split-APK for static & dynamic JNI bindings")
+    p_scan.add_argument("--apk", required=True, help="Path to target .apk, .apks, .xapk, or .dex file")
     p_scan.add_argument("--arch", default="arm64-v8a", help="Target ABI (default: arm64-v8a)")
     p_scan.add_argument("--trace", default=None, help="Optional Dobby register_natives.json path")
+    p_scan.add_argument(
+        "--html-report",
+        default="",
+        help="Write a self-contained interactive JNISleuth Studio HTML report to this path",
+    )
     p_scan.add_argument(
         "--ghidra-headless",
         action="store_true",
@@ -237,6 +273,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Synchronize recovered types, signatures, and OLLVM xrefs with headless IDA Pro 9.0",
     )
     p_scan.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_ui = sub.add_parser("ui", help="Launch the local JNISleuth Studio interactive web workbench")
+    p_ui.add_argument("--apk", default=None, help="Optional APK, Split-APK, or .so to preload")
+    p_ui.add_argument("--arch", default="arm64-v8a", help="Target ABI (default: arm64-v8a)")
+    p_ui.add_argument("--trace", default=None, help="Optional register_natives.json trace to preload")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8765, help="Port number (default: 8765)")
+    p_ui.add_argument("--open", action="store_true", help="Open browser automatically")
 
     p_slice = sub.add_parser(
         "slice", help="Get cross-boundary Java caller + decompiled C slice for a JNI method"
@@ -259,7 +303,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Resolve and optionally patch OLLVM indirect branches (BR X8 / CSEL) in JNI_OnLoad",
     )
     p_deobf.add_argument("--so", required=True, help="Path or name of .so library")
-    p_deobf.add_argument("--offset", default="0x5200", help="Function offset (default: 0x5200)")
+    p_deobf.add_argument("--offset", default="auto", help="Function offset or 'auto' (default: auto)")
     p_deobf.add_argument("--apk", default="", help="Optional APK path")
     p_deobf.add_argument("--patch-out", default="", help="Optional output path for patched ELF .so")
 
@@ -268,7 +312,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Export JNIEnv* C header and function manifest for IDA Pro 9.0 (idapyswitch / idalib / idat64)",
     )
     p_ida.add_argument("--trace", required=True, help="Path to register_natives.json trace")
-    p_ida.add_argument("--database", default="banker_dropper.i64", help="Target IDA .i64 database name")
+    p_ida.add_argument("--database", default="jnisleuth_project.i64", help="Target IDA .i64 database name")
     p_ida.add_argument("--output-header", default="", help="Optional path to write jni_types.h")
 
     p_llm = sub.add_parser(
@@ -294,6 +338,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "scan":
         return cmd_scan(args)
+    if args.command == "ui":
+        return run_ui_server(
+            host=args.host,
+            port=args.port,
+            initial_apk=args.apk,
+            arch=args.arch,
+            trace_path=args.trace,
+            open_browser=bool(args.open),
+        )
     if args.command == "slice":
         return cmd_slice(args)
     if args.command == "upcalls":

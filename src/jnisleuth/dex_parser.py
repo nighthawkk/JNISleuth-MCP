@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
+import tempfile
 import zipfile
 
 from .models import (
@@ -272,8 +278,25 @@ class DexParser:
         return list(native_by_method_idx.values())
 
 
+def _parse_dex_entries_from_zip(zf: zipfile.ZipFile, prefix: str = "") -> tuple[list[DexNativeMethod], int]:
+    all_methods: list[DexNativeMethod] = []
+    dex_count = 0
+    names = sorted(zf.namelist())
+    root_dex = [n for n in names if n.endswith(".dex") and ("/" not in n)]
+    # Fallback to nested/asset DEX if no root classes*.dex exists
+    dex_names = root_dex if root_dex else [n for n in names if n.endswith(".dex")]
+    for dex_name in dex_names:
+        dex_bytes = zf.read(dex_name)
+        if dex_bytes.startswith(b"dex\n"):
+            dex_count += 1
+            label = f"{prefix}{dex_name}" if prefix else dex_name
+            parser = DexParser(dex_bytes, dex_name=label)
+            all_methods.extend(parser.extract_native_methods())
+    return all_methods, dex_count
+
+
 def parse_dex_or_apk(path: str | Path) -> tuple[list[DexNativeMethod], int]:
-    """Parses either a raw `.dex` file or all `classes*.dex` entries inside an `.apk` archive.
+    """Parses a raw `.dex`, standard `.apk`, or Split-APK bundle (`.apks` / `.xapk`).
 
     Returns:
         (list_of_native_methods, number_of_dex_files_parsed)
@@ -288,27 +311,94 @@ def parse_dex_or_apk(path: str | Path) -> tuple[list[DexNativeMethod], int]:
         return parser.extract_native_methods(), 1
 
     if zipfile.is_zipfile(target):
-        all_methods: list[DexNativeMethod] = []
-        dex_count = 0
         with zipfile.ZipFile(target, "r") as zf:
-            dex_names = sorted(
-                name
-                for name in zf.namelist()
-                if name.endswith(".dex") and ("/" not in name)
-            )
-            for dex_name in dex_names:
-                dex_bytes = zf.read(dex_name)
-                if dex_bytes.startswith(b"dex\n"):
-                    dex_count += 1
-                    parser = DexParser(dex_bytes, dex_name=dex_name)
-                    all_methods.extend(parser.extract_native_methods())
-        return all_methods, dex_count
+            all_methods, dex_count = _parse_dex_entries_from_zip(zf)
+            if dex_count > 0:
+                return all_methods, dex_count
 
-    raise ValueError(f"Unsupported file format (expected .apk or .dex): {target}")
+            # Split-APK / XAPK bundle support: inspect nested *.apk archives
+            nested_apks = sorted(n for n in zf.namelist() if n.endswith(".apk"))
+            for apk_member in nested_apks:
+                apk_bytes = zf.read(apk_member)
+                try:
+                    with zipfile.ZipFile(io.BytesIO(apk_bytes), "r") as inner_zf:
+                        inner_methods, inner_cnt = _parse_dex_entries_from_zip(
+                            inner_zf, prefix=f"{Path(apk_member).name}!/"
+                        )
+                        all_methods.extend(inner_methods)
+                        dex_count += inner_cnt
+                except zipfile.BadZipFile:
+                    continue
+            return all_methods, dex_count
+
+    raise ValueError(f"Unsupported file format (expected .apk, .apks, .xapk, or .dex): {target}")
 
 
 # Backwards-compatible alias
 parse_dex_Or_apk = parse_dex_or_apk
+
+
+def decompile_java_class_with_jadx(
+    apk_path: str | Path,
+    class_name: str,
+    timeout_seconds: int = 45,
+) -> str | None:
+    """Decompiles `class_name` from `apk_path` using the local `jadx` CLI if installed."""
+    jadx_bin = os.environ.get("JADX_BIN") or shutil.which("jadx")
+    target = Path(apk_path)
+    if not jadx_bin or not target.exists():
+        return None
+
+    stat = target.stat()
+    cache_key = hashlib.sha256(
+        f"{target.resolve()}:{stat.st_size}:{stat.st_mtime_ns}".encode("utf-8")
+    ).hexdigest()[:16]
+    cache_root = Path(tempfile.gettempdir()) / "jnisleuth_jadx_cache" / cache_key
+    sources_dir = cache_root / "sources"
+    rel_java = Path(*class_name.split(".")).with_suffix(".java")
+    expected_java = sources_dir / rel_java
+
+    if not expected_java.exists():
+        cache_root.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            jadx_bin,
+            "--no-res",
+            "--no-debug-info",
+            "-d",
+            str(cache_root),
+            str(target),
+        ]
+        try:
+            subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return None
+
+    if expected_java.exists():
+        try:
+            return expected_java.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+    return None
+
+
+def get_java_caller_source(
+    method: DexNativeMethod,
+    apk_path: str | Path | None = None,
+    so_name: str = "core-crypto",
+    use_jadx: bool = True,
+) -> tuple[str, str]:
+    """Returns `(java_source, source_mode)` using real `jadx` when available, else a clearly labeled static stub."""
+    if use_jadx and apk_path:
+        real_src = decompile_java_class_with_jadx(apk_path, method.class_name)
+        if real_src:
+            return real_src, "jadx"
+    return synthesize_java_caller_view(method, so_name=so_name), "static-stub"
 
 
 def synthesize_java_caller_view(method: DexNativeMethod, so_name: str = "core-crypto") -> str:

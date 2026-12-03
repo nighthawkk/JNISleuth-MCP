@@ -74,6 +74,15 @@ Follow this deterministic workflow instead of manually grepping strings or guess
      jnisleuth ida-sync --trace <register_natives.json> --output-header jni_types.h
      ```
 
+7. **You want a shareable visual report or local interactive workbench (`JNISleuth Studio`):**
+   - **MCP Tool:** `generate_html_report(apk_path="<path.apk>", output_html_path="<report.html>")`
+   - **CLI Equivalent:**
+     ```bash
+     jnisleuth scan --apk <path.apk> --html-report jnisleuth_report.html
+     jnisleuth ui --apk <path.apk> --port 8765
+     ```
+   - Produces a zero-CDN, offline-capable interactive workbench (Cross-Boundary Bridge, SVG Call Graph, OLLVM & String Lab, and IDA/Ghidra/YARA exports) supporting standard APKs, Split-APK bundles (`.apks`/`.xapk`), `SHT_RELR`/`DT_RELR`, and `PT_DYNAMIC` sectionless ELFs.
+
 ---
 
 ## 2. Common Gotchas & Anti-Patterns to Avoid
